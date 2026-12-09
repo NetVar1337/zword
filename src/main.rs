@@ -665,6 +665,19 @@ impl SearchPaging {
 enum Command {
     /// Inspect an artifact or list archive members without extracting them.
     Inspect(InspectArgs),
+    /// Inspect read-only IDA database functions, names, types, records, ranges, or flags.
+    I64Inspect {
+        path: PathBuf,
+        /// Database section to page.
+        #[arg(long, default_value = "ranges", value_parser = ["records", "ranges", "flags", "functions", "names", "types"])]
+        section: String,
+        /// Starting ordinal within the section.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Maximum number of entries (1–256).
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..=256))]
+        limit: u64,
+    },
     /// Inspect Mach-O metadata at one dyld cache image index.
     DyldImage(DyldInput),
     /// Pin a dyld cache image and its verified companions for native analysis.
@@ -2625,6 +2638,9 @@ fn persisted_native_store(command: &mut Command) -> Option<&mut PathBuf> {
 fn run(command: Command) -> Result<()> {
     match command {
         Command::Firmware(command) => zword::raw_firmware_cli::run(command)?,
+        Command::I64Inspect { path, section, offset, limit } => {
+            println!("{}", serde_json::to_string(&zword::i64::query(&path, &section, offset, limit as usize)?)?);
+        }
         Command::Inspect(InspectArgs {
             path,
             offset,

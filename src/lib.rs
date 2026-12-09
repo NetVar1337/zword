@@ -137,6 +137,7 @@ pub mod devicetree;
 pub mod firmware_base;
 pub mod iboot;
 pub mod iboot_symbols;
+pub mod i64;
 pub mod im4m;
 mod im4m_der;
 mod im4m_digest;
