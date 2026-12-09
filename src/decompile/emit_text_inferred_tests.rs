@@ -166,6 +166,57 @@ fn mixed_boolean_add_keeps_the_native_sum_and_its_citations() {
 }
 
 #[test]
+fn xor_and_shifted_carry_becomes_a_sum_with_native_provenance() {
+    use super::pipeline::{Context, run};
+    use super::structure_check::{TextCheck, check};
+
+    // mov rax, rcx; xor rax, rdx; and rcx, rdx; shl rcx, 1; add rax, rcx; ret
+    let graph = block(&[
+        &[0x48, 0x89, 0xc8],
+        &[0x48, 0x31, 0xd0],
+        &[0x48, 0x21, 0xd1],
+        &[0x48, 0xd1, 0xe1],
+        &[0x48, 0x01, 0xc8],
+        RET,
+    ]);
+    let before = run(
+        &graph,
+        &Context::for_profile(profile::before_mba_carry_add()),
+    );
+    let after = run(&graph, &Context::for_profile(profile::current()));
+    let original = before.decompilation.text();
+    assert!(
+        original.contains(" ^ ") && original.contains(" & ") && original.contains(" << "),
+        "{original}"
+    );
+    has(&after.decompilation.text(), "return rcx + rdx;");
+    let provenance = after.provenance.as_ref().unwrap();
+    let plus = after
+        .decompilation
+        .lines
+        .iter()
+        .find_map(|line| {
+            line.tokens.iter().find(|token| {
+                let start = token.start as usize;
+                line.text.get(start..start + usize::from(token.len)) == Some("+")
+            })
+        })
+        .expect("the simplified addition cites its inputs");
+    let addresses: Vec<_> = provenance
+        .members(plus.origin)
+        .iter()
+        .map(|&index| provenance.instructions[index as usize].0)
+        .collect();
+    for offset in [3, 6, 9, 12] {
+        assert!(addresses.contains(&(ENTRY + offset)), "{addresses:x?}");
+    }
+    assert_eq!(
+        check(&after.ir, &after, 1..65),
+        TextCheck::Passed { compared: 64 }
+    );
+}
+
+#[test]
 fn a_parameter_read_at_one_width_is_a_pointer_to_it() {
     // mov eax, [rcx+8]; add eax, [rcx+0xc]; ret
     let (before, after, _) = texts(&[&[0x8b, 0x41, 0x08], &[0x03, 0x41, 0x0c], RET]);

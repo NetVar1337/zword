@@ -1263,12 +1263,8 @@ fn use_types_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(use_types_semantic_key(key))
 }
 
-/// New plans print the mixed Boolean-arithmetic layer over use types
-/// (`PassSet::MBA_ADD`): `(x & y) + (x | y)` is `x + y`. Plans made under
-/// the use-types key, or an earlier one, keep it and their bytes. The
-/// callee sources keep the return-types digest: the layer asks the callee
-/// source nothing.
-fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+/// The mixed Boolean-arithmetic key before XOR-and-carry recovery.
+fn mba_add_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = use_types_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_mba_add(semantic);
@@ -1278,13 +1274,29 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+fn mba_add_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(mba_add_semantic_key(key))
+}
+
+/// New plans also recover additions from XOR and carry terms. Earlier keys
+/// and their callee-source digest remain unchanged.
+fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = mba_add_semantic_key(key);
+    let semantic = semantic_profiles::with_mba_carry_add(semantic_profile_of(Some(&key)));
+    key.semantic_profile = semantic.id;
+    key
+}
+
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
-    let use_types = use_types_semantic_key(key.clone());
+    let mba_marked = mba_add_newest_key(key.clone());
+    let mba = mba_add_semantic_key(key.clone());
     [
         (newest != latest).then_some(newest),
-        (latest != use_types).then_some(latest),
+        Some(latest),
+        (mba_marked != mba).then_some(mba_marked),
+        Some(mba),
     ]
     .into_iter()
     .flatten()
@@ -3670,6 +3682,8 @@ impl SweepRunner {
                         || *key == return_types_newest_key(profile(&key.name))
                         || *key == use_types_semantic_key(profile(&key.name))
                         || *key == use_types_newest_key(profile(&key.name))
+                        || *key == mba_add_semantic_key(profile(&key.name))
+                        || *key == mba_add_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -8627,7 +8641,7 @@ mod tests {
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
-            let latest = latest_semantic_key(profile(name));
+            let latest = mba_add_semantic_key(profile(name));
             let uses = use_types_semantic_key(profile(name));
             assert_eq!(latest.name, uses.name);
             let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
@@ -8645,9 +8659,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_ne!(newest_key(profile(name)), latest);
-            } else {
-                assert_eq!(newest_key(profile(name)), latest);
+            }
+            assert_eq!(keys.remove(0), latest_semantic_key(profile(name)));
+            if name == READABLE_SWEEP_PROFILE {
+                assert_eq!(keys.remove(0), mba_add_newest_key(profile(name)));
             }
             assert_eq!(keys.remove(0), latest);
             // Every earlier key, as it was listed before the layer.
@@ -8661,6 +8676,33 @@ mod tests {
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &uses).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn carry_add_key_keeps_prior_sweep_keys_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        ] {
+            let key = profile(name);
+            let latest = latest_semantic_key(key.clone());
+            let prior = mba_add_semantic_key(key.clone());
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            assert!(semantic.has_mba_carry_add());
+            assert_eq!(
+                semantic_profiles::without_mba_carry_add(semantic).id,
+                prior.semantic_profile
+            );
+            assert_eq!(latest.semantic_profile, prior.semantic_profile | (1 << 39));
+            assert_eq!(latest.callee_sources, prior.callee_sources);
+            let keys: Vec<_> = detached_semantic_keys(key.clone()).collect();
+            assert!(keys.contains(&mba_add_newest_key(key)));
+            assert!(keys.contains(&prior));
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &prior).unwrap()
             );
         }
     }
@@ -8686,9 +8728,11 @@ mod tests {
             let all: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             assert_eq!(all[0], newest);
             assert_eq!(all[1], latest);
-            // A v125 plan made before the mixed Boolean-arithmetic layer:
-            // the use-types key with the marker.
-            let keys = &all[2..];
+            // The previous MBA key remains available, with and without
+            // the discovery marker.
+            assert_eq!(all[2], mba_add_newest_key(profile(name)));
+            assert_eq!(all[3], mba_add_semantic_key(profile(name)));
+            let keys = &all[4..];
             let uses = use_types_newest_key(profile(name));
             assert_eq!(uses.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
             assert_eq!(keys[0], uses);

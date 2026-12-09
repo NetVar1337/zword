@@ -834,6 +834,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_return_types)
         .map(profile::with_use_types)
         .map(profile::with_mba_add)
+        .map(profile::with_mba_carry_add)
     })
 }
 
@@ -1351,6 +1352,7 @@ pub(crate) fn native(
                     conditions: profile.passes.contains(PassSet::CONDITIONS),
                     aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
                     mba_add: profile.has_mba_add(),
+                    mba_carry_add: profile.has_mba_carry_add(),
                 };
                 let mut stats = simplify::run(&mut function, &options);
                 // The use-types layer also folds the loads of constant data

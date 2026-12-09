@@ -253,12 +253,16 @@ The use-types layer (profile bit 37, `PassSet::USE_TYPES`) applies last, over re
 
 ### Mixed Boolean-arithmetic (profiles with `PassSet::MBA_ADD`, `src/decompile/rules.rs`)
 
-The mixed Boolean-arithmetic layer (profile bit 38, `PassSet::MBA_ADD`) applies last, over use types (the semantic key of new sweep plans after the use-types key, whose plans keep their key and bytes; the callee-source digest stays the return-types one, as the layer makes no query outside the function). It adds one simplifier rule, `mba_add`.
+The mixed Boolean-arithmetic layer (profile bit 38, `PassSet::MBA_ADD`) applies over use types (the semantic key after the use-types key, whose plans keep their key and bytes; the callee-source digest stays the return-types one, as the layer makes no query outside the function). It adds one simplifier rule, `mba_add`.
 
 - `(x & y) + (x | y)` prints as `x + y` when both bitwise operations read the same two values (the same SSA values, in either operand order, with the AND or the OR on either side of the addition) and the two values, both bitwise results and the sum have one width. The sum wraps at that width as the original did: at each bit the AND and the OR together count the set input bits, as `x + y` does.
 - The simplified addition cites the instructions of the AND, the OR and the ADD.
 - Only the sum changes. The flags of the addition are a separate value computed from the AND and the OR results, and a condition on them still reads those; a bitwise result with another reader is still computed and printed for it.
 - An addition whose bitwise operands differ (`(x & y) + (x | z)`), or whose widths differ, is left as it is. Earlier profiles keep their original expressions.
+
+### XOR-and-carry addition (profiles with `PassSet::MBA_CARRY_ADD`)
+
+The profile bit 39 layer also recovers `(x ^ y) + ((x & y) << 1)` as `x + y` at the same width, including commuted operands. The sum wraps at that width; its provenance includes the original operations. Earlier profiles and sweep keys retain their original semantics and bytes.
 
 ### Profile ids
 

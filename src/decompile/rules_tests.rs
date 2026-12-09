@@ -624,6 +624,29 @@ fn arithmetic_cases() -> Vec<Case> {
         let and = s.bin(BinaryOp::And, x, y, bits);
         Some(s.bin(BinaryOp::Add, or, and, bits))
     }));
+    for reverse_add in [false, true] {
+        for reverse_and in [false, true] {
+            cases.push(case(
+                MBA_CARRY_ADD,
+                format!("xor plus carry {reverse_add} {reverse_and}"),
+                0,
+                move |s, bits, _| {
+                    let (x, y) = (s.int(bits), s.int(bits));
+                    let xor = s.bin(BinaryOp::Xor, x, y, bits);
+                    let (a, b) = if reverse_and { (y, x) } else { (x, y) };
+                    let and = s.bin(BinaryOp::And, a, b, bits);
+                    let one = s.k(1, 8);
+                    let shift = s.bin(BinaryOp::ShiftLeft, and, one, bits);
+                    let (a, b) = if reverse_add {
+                        (shift, xor)
+                    } else {
+                        (xor, shift)
+                    };
+                    Some(s.bin(BinaryOp::Add, a, b, bits))
+                },
+            ));
+        }
+    }
     for op in SHIFTS {
         cases.push(case(
             SHIFT_ZERO_COUNT,
@@ -1557,6 +1580,7 @@ fn exhaustive(case: &Case, bits: u16, constants: &[u128]) -> Option<u64> {
     let options = Options {
         aarch64_signed_add: case.rule == COND_AARCH64_SIGNED_ADD,
         mba_add: case.rule == MBA_ADD,
+        mba_carry_add: case.rule == MBA_CARRY_ADD,
         ..rules_only()
     };
     let pair = simplify_pattern_with_options(sketch.returning(root), &options);
@@ -1660,6 +1684,7 @@ fn random(
     let options = Options {
         aarch64_signed_add: case.rule == COND_AARCH64_SIGNED_ADD,
         mba_add: case.rule == MBA_ADD,
+        mba_carry_add: case.rule == MBA_CARRY_ADD,
         ..rules_only()
     };
     let pair = simplify_pattern_with_options(sketch.returning(root), &options);
@@ -1867,6 +1892,82 @@ fn fired_on(root_of: impl FnOnce(&mut Sketch) -> ValueId) -> (Function, Stats) {
     let root = root_of(&mut sketch);
     let pair = simplify_pattern(sketch.returning(root));
     (pair.after, pair.stats)
+}
+#[test]
+fn carry_add_requires_matching_operands_and_a_one_bit_left_shift() {
+    for (count, op, different, narrow) in [
+        (1, BinaryOp::ShiftLeft, false, false),
+        (2, BinaryOp::ShiftLeft, false, false),
+        (1, BinaryOp::ShiftRight, false, false),
+        (1, BinaryOp::ShiftLeft, true, false),
+        (1, BinaryOp::ShiftLeft, false, true),
+    ] {
+        let mut s = Sketch::new();
+        let (x, y) = (s.int(64), s.int(64));
+        let xor = s.bin(BinaryOp::Xor, x, y, 64);
+        let other = if different { s.int(64) } else { y };
+        let and = if narrow {
+            let a = s.op(Op::Extract { v: x, lo: 0 }, 32);
+            let b = s.op(Op::Extract { v: other, lo: 0 }, 32);
+            let inner = s.bin(BinaryOp::And, a, b, 32);
+            s.op(
+                Op::Ext {
+                    signed: false,
+                    v: inner,
+                },
+                64,
+            )
+        } else {
+            s.bin(BinaryOp::And, x, other, 64)
+        };
+        let one = s.k(count, 8);
+        let shift = s.bin(op, and, one, 64);
+        let root = s.bin(BinaryOp::Add, xor, shift, 64);
+        let function = s.returning(root);
+        let disabled = simplify_pattern(function.clone());
+        assert_eq!(disabled.stats.fired(MBA_CARRY_ADD), 0);
+        let enabled = simplify_pattern_with_options(
+            function,
+            &Options {
+                mba_carry_add: true,
+                ..rules_only()
+            },
+        );
+        assert_eq!(
+            enabled.stats.fired(MBA_CARRY_ADD),
+            u64::from(count == 1 && op == BinaryOp::ShiftLeft && !different && !narrow)
+        );
+    }
+}
+
+#[test]
+fn carry_add_supports_one_and_128_bit_values_and_consumes_origins() {
+    for bits in [1, 128] {
+        let mut s = Sketch::new();
+        let (x, y) = (s.int(bits), s.int(bits));
+        let xor = s.bin(BinaryOp::Xor, x, y, bits);
+        let and_insn = s.insn();
+        let and = s.bin(BinaryOp::And, y, x, bits);
+        let shift_insn = s.insn();
+        let one = s.k(1, 8);
+        let shift = s.bin(BinaryOp::ShiftLeft, and, one, bits);
+        let add_insn = s.insn();
+        let root = s.bin(BinaryOp::Add, shift, xor, bits);
+        let pair = simplify_pattern_with_options(
+            s.returning(root),
+            &Options {
+                mba_carry_add: true,
+                ..rules_only()
+            },
+        );
+        let root = pair.after.value(returned(&pair.after, 0));
+        assert_eq!(root.op, Op::Bin(BinaryOp::Add, x, y));
+        assert_eq!(root.rule, Some(MBA_CARRY_ADD));
+        assert_eq!(
+            pair.after.origins.members(root.origin),
+            [0, and_insn, shift_insn, add_insn]
+        );
+    }
 }
 
 #[test]

@@ -641,6 +641,7 @@ fn analyze_image(
         let profile = decompile::profile::with_return_types(profile);
         let profile = decompile::profile::with_use_types(profile);
         let profile = decompile::profile::with_mba_add(profile);
+        let profile = decompile::profile::with_mba_carry_add(profile);
         let context = decompile::pipeline::Context::for_profile(profile);
         decompile::pipeline::run_with(&graph, &context, callees)
     };

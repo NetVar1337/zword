@@ -144,8 +144,10 @@ pub const BIT_TEST_UPDATE: RuleId = 101;
 pub const COND_AARCH64_SIGNED_ADD: RuleId = 102;
 pub const MBA_ADD: RuleId = 103;
 
+pub const MBA_CARRY_ADD: RuleId = 104;
+
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 104;
+pub const RULE_ID_LIMIT: usize = 105;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -179,6 +181,7 @@ pub static RULES: &[Rule] = &[
     rule!(SUB_CONSTANT, Bin, sub_constant),
     rule!(ADD_ADD_CONSTANT, Bin, add_add_constant),
     rule!(MBA_ADD, Add, mba_add),
+    rule!(MBA_CARRY_ADD, Add, mba_carry_add),
     rule!(XOR_SELF, Bin, xor_self),
     rule!(XOR_ZERO, Bin, xor_zero),
     rule!(AND_SELF, Bin, and_self),
@@ -572,6 +575,44 @@ fn mba_add(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     }
     cx.consume(left);
     cx.consume(right);
+    Some(Action::Rewrite(Op::Bin(BinaryOp::Add, x, y)))
+}
+
+/// XOR gives the sum without carries; shifted AND supplies the carries.
+fn mba_carry_add(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let (BinaryOp::Add, left, right) = cx.bin(v)? else {
+        return None;
+    };
+    let (xor, shift) = if matches!(cx.bin(left), Some((BinaryOp::Xor, _, _))) {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let (BinaryOp::Xor, x, y) = cx.bin(xor)? else {
+        return None;
+    };
+    let (BinaryOp::ShiftLeft, and, count) = cx.bin(shift)? else {
+        return None;
+    };
+    if cx.constant(count)? != 1 {
+        return None;
+    }
+    let (BinaryOp::And, a, b) = cx.bin(and)? else {
+        return None;
+    };
+    let bits = cx.bits(v);
+    if !(1..=128).contains(&bits)
+        || [xor, shift, and, x, y, a, b]
+            .into_iter()
+            .any(|id| cx.bits(id) != bits)
+        || !((x == a && y == b) || (x == b && y == a))
+    {
+        return None;
+    }
+    cx.consume(xor);
+    cx.consume(shift);
+    cx.consume(and);
+    cx.consume(count);
     Some(Action::Rewrite(Op::Bin(BinaryOp::Add, x, y)))
 }
 
