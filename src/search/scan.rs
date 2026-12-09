@@ -1117,7 +1117,7 @@ impl Cursor {
     }
 
     pub fn decode(text: &str, fingerprint: &str) -> Result<Self> {
-        let fields: Vec<&str> = text.trim().split('.').collect();
+        let fields: Vec<&str> = text.trim().splitn(11, '.').collect();
         anyhow::ensure!(
             text.len() <= 256 && fields.len() == 10 && fields[0] == "c1",
             "cursor is malformed: pass next_cursor of a previous reply unchanged"
