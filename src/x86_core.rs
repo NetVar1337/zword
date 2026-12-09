@@ -117,6 +117,42 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     {
         return exact(effects);
     }
+    if schema_version >= super::X86_LEAVEW_IR_SCHEMA_VERSION && instruction.code() == Code::Leavew {
+        let frame = register_slice(Register::RBP).unwrap();
+        let saved = Location::Memory {
+            address: EffectiveAddress::from(EffectiveAddressParts {
+                segment: None,
+                linear_bits: None,
+                address_bits: 64,
+                base: Some(frame.clone()),
+                index: None,
+                index_signed: false,
+                scale: 1,
+                displacement: 0,
+                absolute: None,
+            }),
+            bits: 16,
+        };
+        return exact(vec![
+            write(
+                Location::Register {
+                    slice: register_slice(Register::RSP).unwrap(),
+                },
+                binary_constant(
+                    BinaryOp::Add,
+                    read(Location::Register { slice: frame }),
+                    2,
+                    64,
+                ),
+            ),
+            write(
+                Location::Register {
+                    slice: register_slice(Register::BP).unwrap(),
+                },
+                read(saved),
+            ),
+        ]);
+    }
     if let Some(effects) = lift_core(instruction) {
         return exact(effects);
     }
@@ -971,7 +1007,7 @@ mod tests {
     use super::super::x86_eval::{Flags, Machine};
     use super::super::{
         AARCH64_PACKED_FP_IR_SCHEMA_VERSION, ControlTarget, InstructionIr,
-        X86_CORE_IR_SCHEMA_VERSION, lift_record_for_schema,
+        X86_CORE_IR_SCHEMA_VERSION, X86_LEAVEW_IR_SCHEMA_VERSION, lift_record_for_schema,
     };
     use super::*;
     use crate::analysis::InstructionRecord;
@@ -1235,6 +1271,31 @@ mod tests {
         // The 16-bit form is not modeled.
         assert_eq!(lift(&[0x66, 0xc9]).status, LiftStatus::Opaque);
         assert_eq!(lift_at(&[0xc9], PRE_CORE).status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn leavew_uses_the_full_old_frame_pointer_and_preserves_flags() {
+        let mut initial_flags = flags("101010");
+        initial_flags.df = Some(true);
+        for (frame, expected_stack) in [
+            (0x1234_5678_0000_2000, 0x1234_5678_0000_2002),
+            (u64::MAX - 1, 0),
+        ] {
+            let mut machine =
+                Machine::new(&[("rbp", frame), ("rsp", 0x3000)]).with_flags(initial_flags);
+            machine.store(frame, 16, 0xabcd);
+            machine.store(0x3000, 16, 0x1234);
+            let ir = lift_at(&[0x66, 0xc9], X86_LEAVEW_IR_SCHEMA_VERSION);
+            assert_eq!(ir.status, LiftStatus::Exact);
+            machine.run(&ir.effects);
+            assert_eq!(machine.register("rsp"), expected_stack);
+            assert_eq!(machine.register("rbp"), (frame & !0xffff) | 0xabcd);
+            assert_eq!(machine.flags, initial_flags);
+        }
+        assert_eq!(
+            lift_at(&[0x66, 0xc9], X86_LEAVEW_IR_SCHEMA_VERSION - 1).status,
+            LiftStatus::Opaque
+        );
     }
 
     #[test]

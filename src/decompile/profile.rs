@@ -19,9 +19,10 @@ use crate::ir::{
     MIPS_O32_IR_SCHEMA_VERSION, NATIVE_COVERAGE_IR_SCHEMA_VERSION, PPU_CONDITION_IR_SCHEMA_VERSION,
     R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION, R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
     R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
-    X86_PACKED_CONVERT_IR_SCHEMA_VERSION, X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into,
-    graph_has_aarch64_aes, graph_has_aarch64_pe_gaps, graph_has_aarch64_system,
-    graph_has_aarch64_vector_compare_add, graph_has_mips_hi_lo, graph_has_modeled_dit,
+    X86_LEAVEW_IR_SCHEMA_VERSION, X86_PACKED_CONVERT_IR_SCHEMA_VERSION,
+    X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into, graph_has_aarch64_aes,
+    graph_has_aarch64_pe_gaps, graph_has_aarch64_system, graph_has_aarch64_vector_compare_add,
+    graph_has_mips_hi_lo, graph_has_modeled_dit, graph_has_x86_leavew,
     graph_has_x86_packed_convert, graph_has_x86_vex_extract, graph_has_x86_xmm_argument_write,
     supports_schema,
 };
@@ -709,15 +710,17 @@ const USE_TYPES_PROFILE_OFFSET: ProfileId = 1 << 37;
 /// semantic key after the use-types key: a twin of every row, for every
 /// format, applied last, over the use-types layer (bit 38).
 const MBA_ADD_PROFILE_OFFSET: ProfileId = 1 << 38;
-/// The lazy offsets above the former `u32` id. A new layer adds its bit
-/// (`1 << 39`, then `1 << 40`, ...) here and its pass in `lazy_twin`.
+/// Schema upgrade for x86-64 16-bit LEAVE, preserving the selected row's passes.
+const X86_LEAVEW_PROFILE_OFFSET: ProfileId = 1 << 39;
+/// The lazy offsets above the former `u32` id.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
     | NAMES_PROFILE_OFFSET
     | RETURN_TYPES_PROFILE_OFFSET
     | USE_TYPES_PROFILE_OFFSET
-    | MBA_ADD_PROFILE_OFFSET;
+    | MBA_ADD_PROFILE_OFFSET
+    | X86_LEAVEW_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1149,6 +1152,9 @@ fn lazy_twin_shared(
         if lazy & MBA_ADD_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::MBA_ADD);
         }
+        if lazy & X86_LEAVEW_PROFILE_OFFSET != 0 {
+            twin.ir_schema = X86_LEAVEW_IR_SCHEMA_VERSION;
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -1164,6 +1170,10 @@ fn with_offsets(
         return profile_;
     }
     twin_slot((profile_.id | add) & !remove).unwrap_or(profile_)
+}
+
+pub(crate) fn with_x86_leavew(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, X86_LEAVEW_PROFILE_OFFSET, 0)
 }
 
 /// The id with every twin offset removed: the native row whose lift and
@@ -1863,7 +1873,7 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
-    with_mba_add(before_mba_add())
+    with_x86_leavew(with_mba_add(before_mba_add()))
 }
 
 /// The dispatcher of `current()` before the mixed Boolean-arithmetic
@@ -2258,6 +2268,15 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.id & X86_LEAVEW_PROFILE_OFFSET != 0 {
+        let prior = with_offsets(requested, 0, X86_LEAVEW_PROFILE_OFFSET);
+        let selected = for_graph_with_callees(prior, graph, callees);
+        return if graph_has_x86_leavew(graph) {
+            with_x86_leavew(selected)
+        } else {
+            selected
+        };
+    }
     if requested.has_mba_add() {
         return with_mba_add(for_graph_with_callees(
             without_mba_add(requested),
@@ -2651,6 +2670,15 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.id & X86_LEAVEW_PROFILE_OFFSET != 0 {
+        let prior = with_offsets(requested, 0, X86_LEAVEW_PROFILE_OFFSET);
+        let selected = for_graph(prior, graph);
+        return if graph_has_x86_leavew(graph) {
+            with_x86_leavew(selected)
+        } else {
+            selected
+        };
+    }
     if requested.has_mba_add() {
         return with_mba_add(for_graph(without_mba_add(requested), graph));
     }
@@ -3224,7 +3252,7 @@ mod tests {
         assert_eq!(macho_darwin_stack_check_x12_dispatch().ir_schema, 44);
         assert_eq!(aarch64_aes_dispatch().ir_schema, 45);
         assert_eq!(before_readable().ir_schema, 46);
-        assert_eq!(current().ir_schema, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
+        assert_eq!(current().ir_schema, X86_LEAVEW_IR_SCHEMA_VERSION);
         assert_eq!(go_recovery().ir_schema, native.ir_schema);
         assert_eq!(before_readable().ssa_schema, native.ssa_schema);
         assert_eq!(
@@ -3309,7 +3337,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b054);
         assert_eq!(
             current().id,
-            MBA_ADD_PROFILE_OFFSET
+            X86_LEAVEW_PROFILE_OFFSET
+                + MBA_ADD_PROFILE_OFFSET
                 + USE_TYPES_PROFILE_OFFSET
                 + RETURN_TYPES_PROFILE_OFFSET
                 + NAMES_PROFILE_OFFSET
@@ -3940,9 +3969,12 @@ mod tests {
         );
         assert_eq!(before_use_types().id, 0x1f_ffff_b054);
         assert_eq!(before_mba_add().id, 0x3f_ffff_b054);
-        // The mixed Boolean-arithmetic layer (bit 38) over use types.
-        assert_eq!(current().id, before_mba_add().id | MBA_ADD_PROFILE_OFFSET);
-        assert_eq!(current().id, 0x7f_ffff_b054);
+        // The LEAVEW schema layer (bit 39) over mixed Boolean arithmetic.
+        assert_eq!(
+            current().id,
+            before_mba_add().id | MBA_ADD_PROFILE_OFFSET | X86_LEAVEW_PROFILE_OFFSET
+        );
+        assert_eq!(current().id, 0xff_ffff_b054);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             current().passes,

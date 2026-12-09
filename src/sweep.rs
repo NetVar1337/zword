@@ -800,7 +800,16 @@ const STUB_PADDING_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-
 /// The key of a new plan: the latest semantic key, plus the v125 discovery
 /// marker for the formats whose discovery it changes.
 fn newest_key(key: ProfileKey) -> ProfileKey {
-    with_stub_padding_discovery(latest_semantic_key(key))
+    let mut key = latest_semantic_key(key);
+    let prior = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_x86_leavew(prior);
+    if semantic != prior {
+        key.semantic_profile = semantic.id;
+        key.ir_schema_version = semantic.ir_schema;
+        key.callee_sources =
+            Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    }
+    with_stub_padding_discovery(key)
 }
 
 /// The key of a v125 plan made before the readable-text layer: the typed
@@ -1280,10 +1289,12 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
 
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
+    let previous_newest = with_stub_padding_discovery(latest_semantic_key(key.clone()));
     let latest = latest_semantic_key(key.clone());
     let use_types = use_types_semantic_key(key.clone());
     [
-        (newest != latest).then_some(newest),
+        (newest != previous_newest).then_some(newest),
+        (previous_newest != latest).then_some(previous_newest),
         (latest != use_types).then_some(latest),
     ]
     .into_iter()
@@ -3671,6 +3682,8 @@ impl SweepRunner {
                         || *key == use_types_semantic_key(profile(&key.name))
                         || *key == use_types_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
+                        || *key
+                            == with_stub_padding_discovery(latest_semantic_key(profile(&key.name)))
                         || *key == newest_key(profile(&key.name)))
             });
         let batched = manifest.has_batch_results();
@@ -5934,6 +5947,10 @@ mod tests {
                     assert!(
                         detached == super::latest_semantic_key(key.clone())
                             || detached == super::newest_key(key.clone())
+                            || detached
+                                == super::with_stub_padding_discovery(super::latest_semantic_key(
+                                    key.clone()
+                                ))
                             || detached == super::callee_semantic_key(key.clone())
                             || detached == super::callee_newest_key(key.clone())
                             || detached == super::array_semantic_key(key.clone())
@@ -8643,11 +8660,9 @@ mod tests {
             below.semantic_profile = uses.semantic_profile;
             assert_eq!(below, uses);
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            assert_eq!(keys.remove(0), newest_key(profile(name)));
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_ne!(newest_key(profile(name)), latest);
-            } else {
-                assert_eq!(newest_key(profile(name)), latest);
+                assert_eq!(keys.remove(0), with_stub_padding_discovery(latest.clone()));
             }
             assert_eq!(keys.remove(0), latest);
             // Every earlier key, as it was listed before the layer.
@@ -8666,6 +8681,22 @@ mod tests {
     }
 
     #[test]
+    fn leavew_sweep_key_round_trips_and_keeps_the_previous_key() {
+        let base = profile(READABLE_SWEEP_PROFILE);
+        let newest = newest_key(base.clone());
+        let previous = with_stub_padding_discovery(latest_semantic_key(base.clone()));
+        let stored: ProfileKey =
+            serde_json::from_slice(&serde_json::to_vec(&newest).unwrap()).unwrap();
+        assert_eq!(stored, newest);
+        assert_eq!(
+            semantic_profile_of(Some(&stored)).ir_schema,
+            crate::ir::X86_LEAVEW_IR_SCHEMA_VERSION
+        );
+        assert_ne!(stored.semantic_profile, previous.semantic_profile);
+        assert!(detached_semantic_keys(base).any(|key| key == previous));
+    }
+
+    #[test]
     fn v125_discovery_marks_new_elf_and_pe_x64_plans_only() -> Result<()> {
         let limits = DiscoveryLimits::default();
         assert!(STUB_PADDING_DISCOVERY.ends_with("+image-sweep-v125"));
@@ -8673,11 +8704,12 @@ mod tests {
             let latest = latest_semantic_key(profile(name));
             let newest = newest_key(profile(name));
             assert_eq!(newest.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            // Only the marker differs: graphs, IR, semantic key and callee
-            // digest are the profile's.
-            let mut unmarked = newest.clone();
-            unmarked.discovery = None;
-            assert_eq!(unmarked, latest);
+            let previous_newest = with_stub_padding_discovery(latest.clone());
+            assert_ne!(newest.semantic_profile, previous_newest.semantic_profile);
+            assert_eq!(
+                semantic_profile_of(Some(&newest)).ir_schema,
+                crate::ir::X86_LEAVEW_IR_SCHEMA_VERSION
+            );
             assert_ne!(
                 profile_id_for(limits, &newest)?,
                 profile_id_for(limits, &latest)?
@@ -8685,10 +8717,10 @@ mod tests {
             // Earlier plans stay findable after the marked key.
             let all: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             assert_eq!(all[0], newest);
-            assert_eq!(all[1], latest);
+            assert_eq!(all[1], previous_newest);
+            assert_eq!(all[2], latest);
             // A v125 plan made before the mixed Boolean-arithmetic layer:
-            // the use-types key with the marker.
-            let keys = &all[2..];
+            let keys = &all[3..];
             let uses = use_types_newest_key(profile(name));
             assert_eq!(uses.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
             assert_eq!(keys[0], uses);
@@ -8793,7 +8825,7 @@ mod tests {
             let stored: ProfileKey = serde_json::from_slice(&serde_json::to_vec(&newest)?)?;
             assert_eq!(stored, newest);
         }
-        // Every other profile, v123 among them, keeps its keys and ids.
+        // Other profiles have no discovery marker, but retain their old key.
         for name in [
             PE_X64_RESOURCE_CALLS_SWEEP_PROFILE,
             PE_AARCH64_SWEEP_PROFILE,
@@ -8801,9 +8833,10 @@ mod tests {
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
             SWEEP_PROFILE,
         ] {
-            assert_eq!(
-                newest_key(profile(name)),
-                latest_semantic_key(profile(name))
+            let base = profile(name);
+            assert!(
+                detached_semantic_keys(base.clone())
+                    .any(|key| key == latest_semantic_key(base.clone()))
             );
         }
         // A key without the marker serializes exactly as before v125.

@@ -199,6 +199,54 @@ fn run_before(graph: &FunctionGraph) -> Run {
 }
 
 use IssueKind::{FloatCallArgumentNotRendered as Argument, FloatReturnNotRendered as Return};
+#[test]
+fn current_profile_selects_leavew_only_for_x86_64_and_preserves_old_profiles() {
+    use crate::ir::{LiftStatus, X86_LEAVEW_IR_SCHEMA_VERSION};
+
+    for format in ["elf", "pe", "macho"] {
+        let instructions: &[&[u8]] = &[&[0x66, 0xc9], RET];
+        let mut graph = graph(format, "x86_64", ENTRY, &[(instructions, &[])]);
+        let previous = profile::with_mba_add(profile::before_mba_add());
+        let old = profile::for_graph(previous, &graph);
+        let selected = profile::for_graph(profile::current(), &graph);
+        assert_eq!(selected.ir_schema, X86_LEAVEW_IR_SCHEMA_VERSION);
+        assert_eq!(selected.passes, old.passes);
+        assert_eq!(profile::profile(selected.id), Some(selected));
+        assert_eq!(
+            profile::for_graph_with_callees(profile::current(), &graph, &NoCallees),
+            selected
+        );
+        let output = run_with(&graph, selected).output;
+        assert_eq!(
+            output.ir.blocks[0].instructions[0].status,
+            LiftStatus::Exact
+        );
+        let old_ir = lift_function_for_schema(&graph, old.ir_schema);
+        assert_ne!(old_ir.blocks[0].instructions[0].status, LiftStatus::Exact);
+        for bytes in ["66c990", "f066c9", "66c966c966c966c966c966c966c966c9"] {
+            graph.blocks[0].instructions[0].bytes = bytes.to_owned();
+            graph.blocks[0].instructions[0].size = (bytes.len() / 2) as u32;
+            assert_eq!(
+                profile::for_graph(profile::current(), &graph),
+                profile::for_graph(previous, &graph)
+            );
+        }
+
+        graph.blocks[0].instructions[0].bytes = "c9".to_owned();
+        graph.blocks[0].instructions[0].size = 1;
+        assert_eq!(
+            profile::for_graph(profile::current(), &graph),
+            profile::for_graph(previous, &graph)
+        );
+        graph.blocks[0].instructions[0].bytes = "66c9".to_owned();
+        graph.blocks[0].instructions[0].size = 2;
+        graph.architecture = "i386".to_owned();
+        assert_eq!(
+            profile::for_graph(profile::current(), &graph),
+            profile::for_graph(previous, &graph)
+        );
+    }
+}
 
 #[test]
 fn row_83_is_selected_for_system_v_and_aapcs64_graphs_only() {
