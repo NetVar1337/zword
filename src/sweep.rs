@@ -800,6 +800,19 @@ const STUB_PADDING_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-
 /// The key of a new plan: the latest semantic key, plus the v125 discovery
 /// marker for the formats whose discovery it changes.
 fn newest_key(key: ProfileKey) -> ProfileKey {
+    let mut key = x86_leavew_key(key);
+    let prior = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_i386_leavew(prior);
+    if semantic != prior {
+        key.semantic_profile = semantic.id;
+        key.ir_schema_version = semantic.ir_schema;
+        key.callee_sources =
+            Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    }
+    key
+}
+
+fn x86_leavew_key(key: ProfileKey) -> ProfileKey {
     let mut key = latest_semantic_key(key);
     let prior = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_x86_leavew(prior);
@@ -1289,11 +1302,13 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
 
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
+    let x86_leavew = x86_leavew_key(key.clone());
     let previous_newest = with_stub_padding_discovery(latest_semantic_key(key.clone()));
     let latest = latest_semantic_key(key.clone());
     let use_types = use_types_semantic_key(key.clone());
     [
-        (newest != previous_newest).then_some(newest),
+        (newest != x86_leavew).then_some(newest),
+        (x86_leavew != previous_newest).then_some(x86_leavew),
         (previous_newest != latest).then_some(previous_newest),
         (latest != use_types).then_some(latest),
     ]
@@ -3684,6 +3699,7 @@ impl SweepRunner {
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key
                             == with_stub_padding_discovery(latest_semantic_key(profile(&key.name)))
+                        || *key == x86_leavew_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
         let batched = manifest.has_batch_results();
@@ -8661,6 +8677,7 @@ mod tests {
             assert_eq!(below, uses);
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             assert_eq!(keys.remove(0), newest_key(profile(name)));
+            assert_eq!(keys.remove(0), x86_leavew_key(profile(name)));
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), with_stub_padding_discovery(latest.clone()));
             }
@@ -8684,13 +8701,13 @@ mod tests {
     fn leavew_sweep_key_round_trips_and_keeps_the_previous_key() {
         let base = profile(READABLE_SWEEP_PROFILE);
         let newest = newest_key(base.clone());
-        let previous = with_stub_padding_discovery(latest_semantic_key(base.clone()));
+        let previous = x86_leavew_key(base.clone());
         let stored: ProfileKey =
             serde_json::from_slice(&serde_json::to_vec(&newest).unwrap()).unwrap();
         assert_eq!(stored, newest);
         assert_eq!(
             semantic_profile_of(Some(&stored)).ir_schema,
-            crate::ir::X86_LEAVEW_IR_SCHEMA_VERSION
+            crate::ir::I386_LEAVEW_IR_SCHEMA_VERSION
         );
         assert_ne!(stored.semantic_profile, previous.semantic_profile);
         assert!(detached_semantic_keys(base).any(|key| key == previous));
@@ -8703,12 +8720,13 @@ mod tests {
         for name in [READABLE_SWEEP_PROFILE, PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE] {
             let latest = latest_semantic_key(profile(name));
             let newest = newest_key(profile(name));
+            let x86_leavew = x86_leavew_key(profile(name));
             assert_eq!(newest.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
             let previous_newest = with_stub_padding_discovery(latest.clone());
             assert_ne!(newest.semantic_profile, previous_newest.semantic_profile);
             assert_eq!(
                 semantic_profile_of(Some(&newest)).ir_schema,
-                crate::ir::X86_LEAVEW_IR_SCHEMA_VERSION
+                crate::ir::I386_LEAVEW_IR_SCHEMA_VERSION
             );
             assert_ne!(
                 profile_id_for(limits, &newest)?,
@@ -8717,10 +8735,11 @@ mod tests {
             // Earlier plans stay findable after the marked key.
             let all: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             assert_eq!(all[0], newest);
-            assert_eq!(all[1], previous_newest);
-            assert_eq!(all[2], latest);
+            assert_eq!(all[1], x86_leavew);
+            assert_eq!(all[2], previous_newest);
+            assert_eq!(all[3], latest);
             // A v125 plan made before the mixed Boolean-arithmetic layer:
-            let keys = &all[3..];
+            let keys = &all[4..];
             let uses = use_types_newest_key(profile(name));
             assert_eq!(uses.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
             assert_eq!(keys[0], uses);

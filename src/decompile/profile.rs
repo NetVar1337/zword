@@ -14,15 +14,16 @@ use crate::decompile::DECOMPILATION_SCHEMA_VERSION;
 use crate::ir::{
     AARCH64_AES_IR_SCHEMA_VERSION, AARCH64_DIT_IR_SCHEMA_VERSION, AARCH64_PAC_LR_IR_SCHEMA_VERSION,
     AARCH64_PE_GAPS_IR_SCHEMA_VERSION, AARCH64_SYSTEM_IR_SCHEMA_VERSION,
-    AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION, I386_ABI_IR_SCHEMA_VERSION, IR_SCHEMA_VERSION,
-    LEGACY_IR_SCHEMA_VERSION, MIPS_HI_LO_IR_SCHEMA_VERSION, MIPS_I_IR_SCHEMA_VERSION,
-    MIPS_O32_IR_SCHEMA_VERSION, NATIVE_COVERAGE_IR_SCHEMA_VERSION, PPU_CONDITION_IR_SCHEMA_VERSION,
+    AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION, I386_ABI_IR_SCHEMA_VERSION,
+    I386_LEAVEW_IR_SCHEMA_VERSION, IR_SCHEMA_VERSION, LEGACY_IR_SCHEMA_VERSION,
+    MIPS_HI_LO_IR_SCHEMA_VERSION, MIPS_I_IR_SCHEMA_VERSION, MIPS_O32_IR_SCHEMA_VERSION,
+    NATIVE_COVERAGE_IR_SCHEMA_VERSION, PPU_CONDITION_IR_SCHEMA_VERSION,
     R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION, R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
     R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
     X86_LEAVEW_IR_SCHEMA_VERSION, X86_PACKED_CONVERT_IR_SCHEMA_VERSION,
     X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into, graph_has_aarch64_aes,
     graph_has_aarch64_pe_gaps, graph_has_aarch64_system, graph_has_aarch64_vector_compare_add,
-    graph_has_mips_hi_lo, graph_has_modeled_dit, graph_has_x86_leavew,
+    graph_has_i386_leavew, graph_has_mips_hi_lo, graph_has_modeled_dit, graph_has_x86_leavew,
     graph_has_x86_packed_convert, graph_has_x86_vex_extract, graph_has_x86_xmm_argument_write,
     supports_schema,
 };
@@ -712,6 +713,8 @@ const USE_TYPES_PROFILE_OFFSET: ProfileId = 1 << 37;
 const MBA_ADD_PROFILE_OFFSET: ProfileId = 1 << 38;
 /// Schema upgrade for x86-64 16-bit LEAVE, preserving the selected row's passes.
 const X86_LEAVEW_PROFILE_OFFSET: ProfileId = 1 << 39;
+/// Schema upgrade for i386 16-bit LEAVE, preserving the selected row's passes.
+const I386_LEAVEW_PROFILE_OFFSET: ProfileId = 1 << 40;
 /// The lazy offsets above the former `u32` id.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
@@ -720,7 +723,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | RETURN_TYPES_PROFILE_OFFSET
     | USE_TYPES_PROFILE_OFFSET
     | MBA_ADD_PROFILE_OFFSET
-    | X86_LEAVEW_PROFILE_OFFSET;
+    | X86_LEAVEW_PROFILE_OFFSET
+    | I386_LEAVEW_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1155,6 +1159,9 @@ fn lazy_twin_shared(
         if lazy & X86_LEAVEW_PROFILE_OFFSET != 0 {
             twin.ir_schema = X86_LEAVEW_IR_SCHEMA_VERSION;
         }
+        if lazy & I386_LEAVEW_PROFILE_OFFSET != 0 {
+            twin.ir_schema = I386_LEAVEW_IR_SCHEMA_VERSION;
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -1174,6 +1181,10 @@ fn with_offsets(
 
 pub(crate) fn with_x86_leavew(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, X86_LEAVEW_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn with_i386_leavew(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, I386_LEAVEW_PROFILE_OFFSET, 0)
 }
 
 /// The id with every twin offset removed: the native row whose lift and
@@ -1873,7 +1884,7 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
-    with_x86_leavew(with_mba_add(before_mba_add()))
+    with_i386_leavew(with_x86_leavew(with_mba_add(before_mba_add())))
 }
 
 /// The dispatcher of `current()` before the mixed Boolean-arithmetic
@@ -2268,6 +2279,15 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.id & I386_LEAVEW_PROFILE_OFFSET != 0 {
+        let prior = with_offsets(requested, 0, I386_LEAVEW_PROFILE_OFFSET);
+        let selected = for_graph_with_callees(prior, graph, callees);
+        return if graph_has_i386_leavew(graph) {
+            with_i386_leavew(selected)
+        } else {
+            selected
+        };
+    }
     if requested.id & X86_LEAVEW_PROFILE_OFFSET != 0 {
         let prior = with_offsets(requested, 0, X86_LEAVEW_PROFILE_OFFSET);
         let selected = for_graph_with_callees(prior, graph, callees);
@@ -2670,6 +2690,15 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.id & I386_LEAVEW_PROFILE_OFFSET != 0 {
+        let prior = with_offsets(requested, 0, I386_LEAVEW_PROFILE_OFFSET);
+        let selected = for_graph(prior, graph);
+        return if graph_has_i386_leavew(graph) {
+            with_i386_leavew(selected)
+        } else {
+            selected
+        };
+    }
     if requested.id & X86_LEAVEW_PROFILE_OFFSET != 0 {
         let prior = with_offsets(requested, 0, X86_LEAVEW_PROFILE_OFFSET);
         let selected = for_graph(prior, graph);
@@ -3252,7 +3281,7 @@ mod tests {
         assert_eq!(macho_darwin_stack_check_x12_dispatch().ir_schema, 44);
         assert_eq!(aarch64_aes_dispatch().ir_schema, 45);
         assert_eq!(before_readable().ir_schema, 46);
-        assert_eq!(current().ir_schema, X86_LEAVEW_IR_SCHEMA_VERSION);
+        assert_eq!(current().ir_schema, I386_LEAVEW_IR_SCHEMA_VERSION);
         assert_eq!(go_recovery().ir_schema, native.ir_schema);
         assert_eq!(before_readable().ssa_schema, native.ssa_schema);
         assert_eq!(
@@ -3813,6 +3842,8 @@ mod tests {
             RETURN_TYPES_PROFILE_OFFSET,
             USE_TYPES_PROFILE_OFFSET,
             MBA_ADD_PROFILE_OFFSET,
+            X86_LEAVEW_PROFILE_OFFSET,
+            I386_LEAVEW_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -3835,9 +3866,16 @@ mod tests {
                 let twin = profile(row.id | lazy).expect("lazy twin");
                 assert_eq!(twin.id, row.id | lazy);
                 assert_eq!(base_profile_id(twin.id), base_profile_id(row.id));
+                let expected_schema = if lazy & I386_LEAVEW_PROFILE_OFFSET != 0 {
+                    I386_LEAVEW_IR_SCHEMA_VERSION
+                } else if lazy & X86_LEAVEW_PROFILE_OFFSET != 0 {
+                    X86_LEAVEW_IR_SCHEMA_VERSION
+                } else {
+                    row.ir_schema
+                };
                 assert_eq!(
                     (twin.ir_schema, twin.ssa_schema, twin.decompilation_schema),
-                    (row.ir_schema, row.ssa_schema, row.decompilation_schema)
+                    (expected_schema, row.ssa_schema, row.decompilation_schema)
                 );
                 assert_eq!(
                     twin.renders_objc_messages(),
@@ -3906,6 +3944,15 @@ mod tests {
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
+            assert_eq!(with_x86_leavew(row).ir_schema, X86_LEAVEW_IR_SCHEMA_VERSION);
+            assert_eq!(
+                with_i386_leavew(row).ir_schema,
+                I386_LEAVEW_IR_SCHEMA_VERSION
+            );
+            assert_eq!(
+                with_i386_leavew(with_x86_leavew(row)).ir_schema,
+                I386_LEAVEW_IR_SCHEMA_VERSION
+            );
         }
         // Fixed order in current(): mixed Boolean-arithmetic over use types
         // over return types over names over cast types
@@ -3916,7 +3963,11 @@ mod tests {
         // library types over literals over Objective-C messages; the ids do
         // not depend on the order.
         assert_eq!(
-            current(),
+            with_offsets(
+                current(),
+                0,
+                X86_LEAVEW_PROFILE_OFFSET | I386_LEAVEW_PROFILE_OFFSET
+            ),
             with_mba_add(with_use_types(with_return_types(with_names(
                 with_cast_types(with_array_types(with_callee_types(with_propagated_types(
                     with_struct_types(with_exact_casts(with_named_types(
@@ -3941,7 +3992,11 @@ mod tests {
                     )))
                 )))
             ))),
-            current()
+            with_offsets(
+                current(),
+                0,
+                X86_LEAVEW_PROFILE_OFFSET | I386_LEAVEW_PROFILE_OFFSET
+            )
         );
         assert_eq!(before_objc_messages().id, 0x1f_b054);
         assert_eq!(before_readable_text().id, 0xff_b054);
@@ -3969,12 +4024,15 @@ mod tests {
         );
         assert_eq!(before_use_types().id, 0x1f_ffff_b054);
         assert_eq!(before_mba_add().id, 0x3f_ffff_b054);
-        // The LEAVEW schema layer (bit 39) over mixed Boolean arithmetic.
+        // The LEAVEW schema layers over mixed Boolean arithmetic.
         assert_eq!(
             current().id,
-            before_mba_add().id | MBA_ADD_PROFILE_OFFSET | X86_LEAVEW_PROFILE_OFFSET
+            before_mba_add().id
+                | MBA_ADD_PROFILE_OFFSET
+                | X86_LEAVEW_PROFILE_OFFSET
+                | I386_LEAVEW_PROFILE_OFFSET
         );
-        assert_eq!(current().id, 0xff_ffff_b054);
+        assert_eq!(current().id, 0x1ff_ffff_b054);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             current().passes,
@@ -4028,7 +4086,14 @@ mod tests {
             before_return_types()
         );
         assert_eq!(without_use_types(before_mba_add()), before_use_types());
-        assert_eq!(without_mba_add(current()), before_mba_add());
+        assert_eq!(
+            without_mba_add(with_offsets(
+                current(),
+                0,
+                X86_LEAVEW_PROFILE_OFFSET | I386_LEAVEW_PROFILE_OFFSET
+            )),
+            before_mba_add()
+        );
     }
 
     #[test]

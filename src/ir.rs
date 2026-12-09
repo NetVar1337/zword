@@ -123,6 +123,8 @@ pub(crate) const AARCH64_PE_GAPS_IR_SCHEMA_VERSION: u32 = 60;
 pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
 /// Operand-size overridden LEAVE in 64-bit x86 mode.
 pub(crate) const X86_LEAVEW_IR_SCHEMA_VERSION: u32 = 61;
+/// Operand-size overridden LEAVE in 32-bit x86 mode.
+pub(crate) const I386_LEAVEW_IR_SCHEMA_VERSION: u32 = 62;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -174,6 +176,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | I386_ABI_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | X86_LEAVEW_IR_SCHEMA_VERSION
+            | I386_LEAVEW_IR_SCHEMA_VERSION
     )
 }
 
@@ -3378,6 +3381,20 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                         && schema_version >= I386_IR_SCHEMA_VERSION
                     {
                         let mut lifted = x86_32_ir::lift_record(record, schema_version);
+                        // Schema 62 must not enable the PE-only indirect-call model on other formats.
+                        if schema_version == I386_LEAVEW_IR_SCHEMA_VERSION
+                            && graph.format != "pe"
+                            && lifted.effects.iter().any(|effect| {
+                                matches!(
+                                    effect,
+                                    Effect::Call {
+                                        target: ControlTarget::Indirect { .. }
+                                    }
+                                )
+                            })
+                        {
+                            lifted = x86_32_ir::lift_record(record, NATIVE_IR_SCHEMA_VERSION);
+                        }
                         // INT 29h is the Windows fast-fail service on i386
                         // too (IR schema 49).
                         // INT3 is a breakpoint, as on x86-64.
@@ -3640,31 +3657,44 @@ fn vex_extract_candidate(record: &InstructionRecord) -> bool {
 }
 
 pub(crate) fn graph_has_x86_leavew(graph: &FunctionGraph) -> bool {
-    graph.architecture == "x86_64"
-        && graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.instructions)
-            .any(|record| {
-                let hex = record.bytes.as_bytes();
-                if record.flow != "next"
-                    || hex.len() < 2
-                    || !hex[hex.len() - 2..].eq_ignore_ascii_case(b"c9")
-                {
-                    return false;
-                }
-                let mut bytes = [0; 15];
-                let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
-                    return false;
-                };
-                if length != record.size as usize || length > bytes.len() {
-                    return false;
-                }
-                let instruction =
-                    Decoder::with_ip(64, &bytes[..length], record.address, DecoderOptions::NONE)
-                        .decode();
-                instruction.len() == length && instruction.code() == iced_x86::Code::Leavew
-            })
+    graph.architecture == "x86_64" && graph_has_leavew(graph, 64)
+}
+
+pub(crate) fn graph_has_i386_leavew(graph: &FunctionGraph) -> bool {
+    graph.architecture == "i386"
+        && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
+        && graph_has_leavew(graph, 32)
+}
+
+fn graph_has_leavew(graph: &FunctionGraph, bitness: u32) -> bool {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .any(|record| {
+            let hex = record.bytes.as_bytes();
+            if record.flow != "next"
+                || hex.len() < 2
+                || !hex[hex.len() - 2..].eq_ignore_ascii_case(b"c9")
+            {
+                return false;
+            }
+            let mut bytes = [0; 15];
+            let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
+                return false;
+            };
+            if length != record.size as usize || length > bytes.len() {
+                return false;
+            }
+            let instruction = Decoder::with_ip(
+                bitness,
+                &bytes[..length],
+                record.address,
+                DecoderOptions::NONE,
+            )
+            .decode();
+            instruction.len() == length && instruction.code() == iced_x86::Code::Leavew
+        })
 }
 
 pub(crate) fn graph_has_x86_vex_extract(graph: &FunctionGraph) -> bool {

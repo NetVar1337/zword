@@ -200,7 +200,7 @@ fn run_before(graph: &FunctionGraph) -> Run {
 
 use IssueKind::{FloatCallArgumentNotRendered as Argument, FloatReturnNotRendered as Return};
 #[test]
-fn current_profile_selects_leavew_only_for_x86_64_and_preserves_old_profiles() {
+fn current_profile_selects_leavew_for_each_x86_mode_and_preserves_old_profiles() {
     use crate::ir::{LiftStatus, X86_LEAVEW_IR_SCHEMA_VERSION};
 
     for format in ["elf", "pe", "macho"] {
@@ -241,9 +241,69 @@ fn current_profile_selects_leavew_only_for_x86_64_and_preserves_old_profiles() {
         graph.blocks[0].instructions[0].bytes = "66c9".to_owned();
         graph.blocks[0].instructions[0].size = 2;
         graph.architecture = "i386".to_owned();
+        graph.entry = 0x1000;
+        graph.blocks[0].start = graph.entry;
+        graph.blocks[0].instructions[0].address = graph.entry;
+        graph.blocks[0].instructions[1].address = graph.entry + 2;
+        let prior = profile::with_x86_leavew(previous);
+        if format == "macho" {
+            assert_eq!(
+                profile::for_graph(profile::current(), &graph),
+                profile::for_graph(prior, &graph)
+            );
+            continue;
+        }
+        let old = profile::for_graph(prior, &graph);
+        let selected = profile::for_graph(profile::current(), &graph);
+        assert_eq!(selected.ir_schema, crate::ir::I386_LEAVEW_IR_SCHEMA_VERSION);
+        assert_eq!(selected.passes, old.passes);
+        assert_eq!(profile::profile(selected.id), Some(selected));
+        assert_eq!(
+            lift_function_for_schema(&graph, selected.ir_schema).blocks[0].instructions[0].status,
+            LiftStatus::Exact
+        );
+        assert_ne!(
+            lift_function_for_schema(&graph, old.ir_schema).blocks[0].instructions[0].status,
+            LiftStatus::Exact
+        );
+        assert_ne!(
+            lift_function_for_schema(&graph, X86_LEAVEW_IR_SCHEMA_VERSION).blocks[0].instructions
+                [0]
+            .status,
+            LiftStatus::Exact
+        );
+        for bytes in ["66c990", "f066c9", "66c966c966c966c966c966c966c966c9"] {
+            graph.blocks[0].instructions[0].bytes = bytes.to_owned();
+            graph.blocks[0].instructions[0].size = (bytes.len() / 2) as u32;
+            assert_eq!(
+                profile::for_graph(profile::current(), &graph),
+                profile::for_graph(prior, &graph)
+            );
+        }
+        graph.blocks[0].instructions[0].bytes = "c9".to_owned();
+        graph.blocks[0].instructions[0].size = 1;
         assert_eq!(
             profile::for_graph(profile::current(), &graph),
-            profile::for_graph(previous, &graph)
+            profile::for_graph(prior, &graph)
+        );
+    }
+}
+
+#[test]
+fn i386_leavew_upgrade_does_not_change_non_pe_call_semantics() {
+    let instructions: &[&[u8]] = &[&[0x66, 0xc9], &[0xff, 0xd0], RET];
+    for format in ["elf", "xbe"] {
+        let mut graph = graph(format, "i386", 0x1000, &[(instructions, &[])]);
+        graph.blocks[0].instructions[1].flow = "call".to_owned();
+        let prior = profile::with_x86_leavew(profile::with_mba_add(profile::before_mba_add()));
+        let old = profile::for_graph(prior, &graph);
+        let selected = profile::for_graph(profile::current(), &graph);
+        assert_eq!(selected.ir_schema, crate::ir::I386_LEAVEW_IR_SCHEMA_VERSION);
+        let before = lift_function_for_schema(&graph, old.ir_schema);
+        let after = lift_function_for_schema(&graph, selected.ir_schema);
+        assert_eq!(
+            serde_json::to_value(&before.blocks[0].instructions[1]).unwrap(),
+            serde_json::to_value(&after.blocks[0].instructions[1]).unwrap()
         );
     }
 }

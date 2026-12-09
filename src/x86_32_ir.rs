@@ -7,10 +7,10 @@ use iced_x86::{
 
 use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
-    I386_ABI_IR_SCHEMA_VERSION, I386_INTEGER_IR_SCHEMA_VERSION, I386_SEGMENT_IR_SCHEMA_VERSION,
-    InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
-    unsupported, x86_core,
+    I386_ABI_IR_SCHEMA_VERSION, I386_INTEGER_IR_SCHEMA_VERSION, I386_LEAVEW_IR_SCHEMA_VERSION,
+    I386_SEGMENT_IR_SCHEMA_VERSION, InstructionIr, LiftStatus, Location, RegisterSlice,
+    SelectCondition, Value, X86BitCountOp, binary, binary_constant, decode_hex_into, location_bits,
+    opaque, operand_immediate, read, unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
@@ -147,6 +147,32 @@ fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effe
         Mnemonic::Push => lift_push(operands),
         Mnemonic::Pop => lift_pop(operands),
         Mnemonic::Leave if instruction.code() == Code::Leaved => Some(lift_leave()),
+        Mnemonic::Leave
+            if instruction.code() == Code::Leavew
+                && schema_version >= I386_LEAVEW_IR_SCHEMA_VERSION =>
+        {
+            Some(vec![
+                write(
+                    Location::Register {
+                        slice: full_register("esp"),
+                    },
+                    binary_constant(
+                        BinaryOp::Add,
+                        read(Location::Register {
+                            slice: full_register("ebp"),
+                        }),
+                        2,
+                        32,
+                    ),
+                ),
+                write(
+                    Location::Register {
+                        slice: register_slice(Register::BP).unwrap(),
+                    },
+                    read(stack_memory("ebp", 16, 0)),
+                ),
+            ])
+        }
         Mnemonic::Add => lift_binary(operands, BinaryOp::Add, FlagRule::X86Add, true),
         Mnemonic::Sub => lift_binary(operands, BinaryOp::Subtract, FlagRule::X86Subtract, true),
         Mnemonic::Cmp => lift_binary(operands, BinaryOp::Subtract, FlagRule::X86Subtract, false),
@@ -607,6 +633,54 @@ mod tests {
             },
             schema_version,
         )
+    }
+
+    #[test]
+    fn leavew_uses_full_frame_address_and_preserves_upper_ebp_and_flags() {
+        use crate::analysis::{AnalysisStatus, BoundaryConfidence};
+        use crate::decompile::eval::{Machine, run_ir_with_image};
+        use crate::ir::{FunctionIr, IrBlock};
+        use crate::ssa::Variable;
+
+        for version in 0..I386_LEAVEW_IR_SCHEMA_VERSION {
+            assert_eq!(
+                lift_hex_for_schema("66c9", version).status,
+                LiftStatus::Opaque
+            );
+        }
+        let leave = lift_hex_for_schema("66c9", I386_LEAVEW_IR_SCHEMA_VERSION);
+        assert_eq!(leave.status, LiftStatus::Exact);
+        for (setup, frame, expected_esp, expected_ebp) in [
+            ("bd78563412", 0x1234_5678, 0x1234_567a, 0x1234_abcd),
+            ("bdfeffffff", 0xffff_fffe, 0, 0xffff_abcd),
+        ] {
+            let ir = FunctionIr {
+                schema_version: I386_LEAVEW_IR_SCHEMA_VERSION,
+                source_schema_version: 1,
+                entry: 0x401000,
+                status: AnalysisStatus::Partial,
+                boundary_confidence: BoundaryConfidence::Unknown,
+                blocks: vec![IrBlock {
+                    start: 0x401000,
+                    successors: Vec::new(),
+                    instructions: vec![
+                        lift_hex_for_schema(setup, I386_LEAVEW_IR_SCHEMA_VERSION),
+                        leave.clone(),
+                    ],
+                }],
+                exact_count: 2,
+                partial_count: 0,
+                opaque_count: 0,
+                lift_coverage: Vec::new(),
+            };
+            let seed = 7;
+            let initial_flags = Machine::new(seed).variable(&Variable::Flags);
+            let trace =
+                run_ir_with_image(&ir, seed, 4, &[(frame, 0xcd), (frame + 1, 0xab)]).unwrap();
+            assert_eq!(trace.machine.register("esp"), Some(expected_esp));
+            assert_eq!(trace.machine.register("ebp"), Some(expected_ebp));
+            assert_eq!(trace.machine.variable(&Variable::Flags), initial_flags);
+        }
     }
 
     #[test]
