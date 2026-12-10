@@ -1,0 +1,1 @@
+__declspec(dllexport) __declspec(noinline) unsigned test_switch(unsigned x,unsigned y){switch(x&7){case 0:return y*13;case 1:return y^0x54321;case 2:return y>>2;case 3:return y|41;case 4:return y+23;case 5:return y*y;case 6:return y&511;default:return y-71;}}

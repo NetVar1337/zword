@@ -137,6 +137,10 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-pe-unwind-in-code-v1"
 );
+const PE_CLANG_SWITCH_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-pe-clang-switch-v1"
+);
 /// Linked ARM32 ELF under `AnalysisProfile::Current` (sweep profile v134
 /// and one-function commands): the function-bounds rules, with the
 /// Thumb-only core an ELF declares in its own metadata as observed mode
@@ -187,79 +191,9 @@ const PE_ANY_SIZE_DIRECTORY_ANALYZER: &str = concat!(
     "+reachable-disassembly-pe-any-size-directory-v1"
 );
 
-/// `Current` is two analyzers for PE x64: an image whose exception
-/// directory is larger than the readers of sweep v124 read in full is
-/// analyzed, and its graphs are named, as `PeAnySizeDirectory`. A graph the
-/// earlier readers saved for such an image (each function partial, the
-/// directory "not indexed") is therefore never served for `Current`.
-///
-/// The row count comes from the headers of the binary's snapshot in this
-/// store, which is what the analyzer reads it from. A binary this store
-/// holds no snapshot of keeps `Current`.
-fn resolved_profile(root: &Path, binary_id: &str, profile: AnalysisProfile) -> AnalysisProfile {
-    if matches!(profile, AnalysisProfile::Current)
-        && large_pe_x64_exception_directory(root, binary_id)
-    {
-        AnalysisProfile::PeAnySizeDirectory
-    } else {
-        profile
-    }
-}
-
-/// Whether the snapshot of `binary_id` is a PE32+ x64 file whose headers
-/// declare more exception rows than `image::PE_X64_LEGACY_EXCEPTION_ROWS`.
-///
-/// The snapshot is not hashed here. Its ID is the digest of its bytes, so
-/// the answer is a property of the ID and is remembered per process; and
-/// either answer names a graph that an analysis of the verified input made,
-/// so a damaged snapshot can cost a cached graph but cannot change one.
-fn large_pe_x64_exception_directory(root: &Path, binary_id: &str) -> bool {
-    type Known = std::collections::HashMap<String, bool>;
-    static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
-    const MAX_KNOWN: usize = 4096;
-    if let Ok(known) = KNOWN.lock()
-        && let Some(large) = known.as_ref().and_then(|known| known.get(binary_id))
-    {
-        return *large;
-    }
-    let Some(rows) = snapshot_exception_rows(root, binary_id) else {
-        return false;
-    };
-    let large = rows.is_some_and(|rows| rows > crate::image::PE_X64_LEGACY_EXCEPTION_ROWS);
-    if let Ok(mut known) = KNOWN.lock() {
-        let known = known.get_or_insert_with(Known::new);
-        if known.len() >= MAX_KNOWN {
-            known.clear();
-        }
-        known.insert(binary_id.to_owned(), large);
-    }
-    large
-}
-
-/// The exception row count in the headers of the stored input of
-/// `binary_id`: `None` when the store holds no readable input file for it,
-/// `Some(None)` when the input is not a PE32+ x64 file.
-fn snapshot_exception_rows(root: &Path, binary_id: &str) -> Option<Option<u64>> {
-    validate_binary_id(binary_id).ok()?;
-    let dir = object_directory(root, binary_id, false).ok()?;
-    let mut candidates = Vec::from([dir.join("input.bin")]);
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten().take(128) {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("input-") && name.ends_with(".bin") {
-                candidates.push(entry.path());
-            }
-        }
-    }
-    candidates.into_iter().find_map(|path| {
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if is_redirect(&metadata) || !metadata.is_file() {
-            return None;
-        }
-        let mut file = File::open(&path).ok()?;
-        Some(crate::image::pe_x64_exception_directory_rows(&mut file))
-    })
+// Each current PE x64 graph has its own identity, including large directories.
+fn resolved_profile(_root: &Path, _binary_id: &str, profile: AnalysisProfile) -> AnalysisProfile {
+    profile
 }
 /// ELF x86-64 under `AnalysisProfile::Current` (one-function commands and
 /// sweep v137):
@@ -278,6 +212,9 @@ fn analyzer_version(
     architecture: &str,
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
+    if matches!(profile, AnalysisProfile::Current) && format == "pe" && architecture == "x86_64" {
+        return PE_CLANG_SWITCH_ANALYZER;
+    }
     // Only `Current` itself (one-function commands and sweep v137) recovers
     // the jump tables of unoptimized ELF x86-64 code; sweep v132 arrives as
     // `PreUnoptimizedDispatch`, which is `Current` without them, and keeps
@@ -3390,6 +3327,7 @@ fn current_manifest(
                     | PE_AARCH64_ANALYZER
                     | PE_I386_ABI_ANALYZER
                     | PE_UNWIND_IN_CODE_ANALYZER
+                    | PE_CLANG_SWITCH_ANALYZER
                     | ELF_NORETURN_CLOSURE_ANALYZER
                     | ELF_PLT_EXPORTS_ANALYZER
                     | PE_ANY_SIZE_DIRECTORY_ANALYZER
@@ -5129,6 +5067,7 @@ mod derived {
                 | PE_HANDLER_KIND_ANALYZER
                 | PE_FH4_RETHROW_ANALYZER
                 | PE_UNWIND_IN_CODE_ANALYZER
+                | PE_CLANG_SWITCH_ANALYZER
                 // `Current` names an ELF x86-64 or AArch64 graph with the
                 // PLT export analyzer; a graph of sweeps v130 and v131 keeps
                 // the closure analyzer's name (`PreElfPltExports`), and one
@@ -5151,6 +5090,7 @@ mod derived {
                 | PE_I386_ABI_ANALYZER => &[
                     AnalysisProfile::PreUnoptimizedDispatch,
                     AnalysisProfile::PreElfPltExports,
+                    AnalysisProfile::PrePeAnySizeDirectory,
                     AnalysisProfile::PeAnySizeDirectory,
                     AnalysisProfile::PrePeUnwindInCode,
                     AnalysisProfile::I386Abi,
@@ -6509,7 +6449,7 @@ mod tests {
         );
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "pe", "x86_64", None),
-            PE_UNWIND_IN_CODE_ANALYZER
+            PE_CLANG_SWITCH_ANALYZER
         );
         // ELF x86-64 and AArch64 name `Current` graphs with the analyzer
         // that adds the PLT export evidence (issue #25), and the graphs of
@@ -6605,7 +6545,7 @@ mod tests {
         drop(image);
         let mut rows = Vec::new();
         for (profile, version) in [
-            (AnalysisProfile::Current, PE_UNWIND_IN_CODE_ANALYZER),
+            (AnalysisProfile::Current, PE_CLANG_SWITCH_ANALYZER),
             (AnalysisProfile::PrePeUnwindInCode, PE_FH4_RETHROW_ANALYZER),
         ] {
             let (pin, planned) = stage_function_batch(&root.0, &binary_id, &graph, profile)?;
@@ -6664,7 +6604,7 @@ mod tests {
         );
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "pe", "x86_64", None),
-            PE_UNWIND_IN_CODE_ANALYZER
+            PE_CLANG_SWITCH_ANALYZER
         );
         for (format, architecture) in [
             ("pe", "aarch64"),
@@ -6712,13 +6652,12 @@ mod tests {
         let resolved = |binary_id: &str, profile| {
             std::mem::discriminant(&resolved_profile(&root.0, binary_id, profile))
         };
-        let any_size = std::mem::discriminant(&AnalysisProfile::PeAnySizeDirectory);
         let current = std::mem::discriminant(&AnalysisProfile::Current);
-        assert!(resolved(&large, AnalysisProfile::Current) == any_size);
+        assert!(resolved(&large, AnalysisProfile::Current) == current);
         assert!(resolved(&small, AnalysisProfile::Current) == current);
         assert!(resolved(&elf, AnalysisProfile::Current) == current);
         assert!(resolved(&unknown, AnalysisProfile::Current) == current);
-        // Only `Current` is resolved: a sweep's profile names its analyzer.
+        // A sweep's profile names its analyzer.
         assert!(
             resolved(&large, AnalysisProfile::PrePeAnySizeDirectory)
                 == std::mem::discriminant(&AnalysisProfile::PrePeAnySizeDirectory)
@@ -6766,36 +6705,31 @@ mod tests {
             cached_function(&root.0, &large, ENTRY, limits)?.map(|_| ()),
             None
         );
-        // A one-function command saves under the any-size analyzer, and that
-        // graph is what `Current` and sweep v129 both find.
+        // The current graph has its own identity, separate from both sweeps.
         let saved = save_function(&root.0, &large, &graph)?;
         assert_ne!(saved.artifact_id, earlier.artifact_id);
-        let any_size_graph = Some((
+        let current_graph = Some((
             saved.artifact_id.clone(),
-            PE_ANY_SIZE_DIRECTORY_ANALYZER.to_owned(),
+            PE_CLANG_SWITCH_ANALYZER.to_owned(),
         ));
-        assert_eq!(cached(&large, AnalysisProfile::Current)?, any_size_graph);
-        assert_eq!(
-            cached(&large, AnalysisProfile::PeAnySizeDirectory)?,
-            any_size_graph
-        );
+        assert_eq!(cached(&large, AnalysisProfile::Current)?, current_graph);
+        assert_eq!(cached(&large, AnalysisProfile::PeAnySizeDirectory)?, None);
         assert_eq!(
             cached(&large, AnalysisProfile::PrePeAnySizeDirectory)?
                 .map(|(artifact_id, _)| artifact_id),
             Some(earlier.artifact_id)
         );
 
-        // The image the earlier readers read in full: one analyzer, one
-        // graph, whichever of the three profiles asks.
+        // The current identity is separate for small directories too.
         let saved = save_function(&root.0, &small, &graph)?;
         let one_graph = Some((
             saved.artifact_id.clone(),
-            PE_UNWIND_IN_CODE_ANALYZER.to_owned(),
+            PE_CLANG_SWITCH_ANALYZER.to_owned(),
         ));
         assert_eq!(cached(&small, AnalysisProfile::Current)?, one_graph);
         assert_eq!(
             cached(&small, AnalysisProfile::PrePeAnySizeDirectory)?,
-            one_graph
+            None
         );
         let again = stage_function(
             &root.0,
@@ -6804,7 +6738,7 @@ mod tests {
             AnalysisProfile::PrePeAnySizeDirectory,
         )?
         .publish()?;
-        assert_eq!(again.artifact_id, saved.artifact_id);
+        assert_ne!(again.artifact_id, saved.artifact_id);
         Ok(())
     }
 

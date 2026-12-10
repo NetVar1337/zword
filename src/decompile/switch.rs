@@ -414,8 +414,6 @@ fn recover_one(
     evidence: &JumpTableEvidence,
     reloads: bool,
 ) -> Option<Switch> {
-    // The HIR rule below proves a condition on an incoming branch.
-    evidence.default_address?;
     let block = function.blocks.get(dispatch as usize)?;
     let Terminator::IndirectJump {
         target, targets, ..
@@ -423,13 +421,33 @@ fn recover_one(
     else {
         return None;
     };
-    let &[guard] = block.preds.as_slice() else {
-        return None;
+    let (guard, sel, high) = if evidence.default_address.is_some() {
+        let &[guard] = block.preds.as_slice() else {
+            return None;
+        };
+        if guard == dispatch {
+            return None;
+        }
+        let (sel, high) = admitted(function, guard, dispatch)?;
+        (guard, sel, high)
+    } else {
+        if evidence.encoding != "x86_64_rip_relative_i32" {
+            return None;
+        }
+        let high = u64::try_from(evidence.entries.len()).ok()?.checked_sub(1)?;
+        if high == 0 || !high.checked_add(1)?.is_power_of_two() {
+            return None;
+        }
+        let sel = block.body.iter().copied().find(|&id| {
+            let Op::Bin(BinaryOp::And, a, b) = function.value(id).op else {
+                return false;
+            };
+            [a, b].into_iter().any(|operand| {
+                matches!(function.value(operand).op, Op::Const(value) if value.get() == u128::from(high))
+            })
+        })?;
+        (dispatch, sel, high)
     };
-    if guard == dispatch {
-        return None;
-    }
-    let (sel, high) = admitted(function, guard, dispatch)?;
     if high >= MAX_CASES {
         return None;
     }

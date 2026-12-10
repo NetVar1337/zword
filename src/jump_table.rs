@@ -238,6 +238,13 @@ pub(crate) fn infer_all(
                     None
                 }
             })
+            .or_else(|| {
+                if unoptimized && image.info.format == "pe" {
+                    general::infer_masked(image, block, pe_profile)
+                } else {
+                    None
+                }
+            })
         })
         .collect()
 }

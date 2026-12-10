@@ -529,6 +529,139 @@ enum Abstract {
     },
 }
 
+/// A low-bit AND covers every row without an out-of-range branch.
+pub(super) fn infer_masked(
+    image: &Image,
+    block: &crate::analysis::Block,
+    pe_profile: PeSwitchProfile,
+) -> Option<Dispatch> {
+    for (position, record) in block.instructions.iter().enumerate() {
+        let Some(mask) = decode_any(record) else {
+            continue;
+        };
+        if !plain(record)
+            || !matches!(
+                mask.code(),
+                Code::And_rm32_imm8 | Code::And_rm32_imm32 | Code::And_EAX_imm32
+            )
+            || mask.op0_kind() != OpKind::Register
+        {
+            continue;
+        }
+        let Some(count) = guarded_count(&mask) else {
+            continue;
+        };
+        if count < 2 || count > MAX_ENTRIES || !count.is_power_of_two() {
+            continue;
+        }
+        let index = gpr(mask.op0_register())?;
+        let selector = Selector::Register { index, bits: 32 };
+        let mut registers = [Abstract::Unknown; 16];
+        registers[index] = Abstract::Index;
+        let tail = block.instructions.get(position + 1..)?;
+        if tail.len() > MAX_DISPATCH_INSTRUCTIONS || tail.is_empty() {
+            continue;
+        }
+        let mut factory = InstructionInfoFactory::new();
+        if tail.iter().any(|record| {
+            let Some(instruction) = decode_any(record) else {
+                return true;
+            };
+            factory
+                .info(&instruction)
+                .used_memory()
+                .iter()
+                .any(|memory| {
+                    !matches!(
+                        memory.access(),
+                        OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess
+                    )
+                })
+        }) {
+            continue;
+        }
+        let dispatch = crate::analysis::Block {
+            start: mask.next_ip(),
+            instructions: tail.to_vec(),
+            successors: block.successors.clone(),
+        };
+        let Some(evaluated) = evaluate_dispatch(
+            &dispatch, &mask, selector, count, registers, pe_profile, false,
+        ) else {
+            continue;
+        };
+        let EvaluatedDispatch {
+            jump,
+            table_address,
+            row_bytes,
+            signed,
+            base,
+            remap_address,
+        } = evaluated;
+        if row_bytes != 4
+            || !signed
+            || base != Some(table_address)
+            || remap_address.is_some()
+            || table_address % 4 != 0
+        {
+            continue;
+        }
+        let end = jump.next_ip();
+        let table_end = table_address.checked_add(count.checked_mul(4)?)?;
+        let (file_offset, bytes) = image
+            .read_static_dispatch_table(table_address, (count * 4) as usize)
+            .ok()?;
+        if (record.address..end).contains(&table_address)
+            || (table_address..table_end).contains(&record.address)
+        {
+            continue;
+        }
+        let mut entries = Vec::with_capacity(count as usize);
+        for (index, row) in bytes.chunks_exact(4).enumerate() {
+            let displacement = i32::from_le_bytes(row.try_into().ok()?);
+            let target = table_address.checked_add_signed(i64::from(displacement))?;
+            if !image.is_executable_address(target)
+                || (record.address..end).contains(&target)
+                || (table_address..table_end).contains(&target)
+            {
+                return None;
+            }
+            let offset = index as u64 * 4;
+            entries.push(JumpTableEntry {
+                index: index as u32,
+                entry_address: table_address.checked_add(offset)?,
+                file_offset: file_offset.checked_add(offset)?,
+                bytes: row.iter().map(|byte| format!("{byte:02x}")).collect(),
+                target_address: target,
+            });
+        }
+        if entries.len() != count as usize {
+            return None;
+        }
+        return Some(Dispatch {
+            jump_address: jump.ip(),
+            protected_start: record.address.checked_add(1)?,
+            compare_address: record.address,
+            evidence: JumpTableEvidence {
+                encoding: table_encoding(4, true, base, table_address).to_owned(),
+                selector: format!("{:?}", mask.op0_register()).to_ascii_lowercase(),
+                guard_address: record.address,
+                alternate_guard_address: None,
+                reentry_guards: Vec::new(),
+                default_address: None,
+                table_address,
+                table_file_offset: file_offset,
+                target_base: None,
+                index_remap: None,
+                selector_proof: None,
+                entries,
+                assumptions: Vec::new(),
+            },
+        });
+    }
+    None
+}
+
 pub(super) fn infer(
     image: &Image,
     graph: &FunctionGraph,

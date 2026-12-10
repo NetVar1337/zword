@@ -2089,7 +2089,7 @@ fn analyze_whole_function(
     // `PrePeUnwindInCode`, so their graphs keep the tables they were made
     // with.
     let unoptimized_dispatch = matches!(profile, AnalysisProfile::Current)
-        && image.info.format == "elf"
+        && matches!(image.info.format.as_str(), "elf" | "pe")
         && image.info.architecture == "x86_64";
     let profile = match profile {
         AnalysisProfile::PreUnoptimizedDispatch => AnalysisProfile::Current,
