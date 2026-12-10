@@ -40,7 +40,7 @@ pub fn max_pdb_file_bytes() -> Result<u64> {
     match std::env::var("ZWORD_MAX_PDB_BYTES") {
         Ok(value) => {
             let max: u64 = value.parse().context("invalid ZWORD_MAX_PDB_BYTES")?;
-            anyhow::ensure!(max > 0 && max < usize::MAX as u64, "invalid ZWORD_MAX_PDB_BYTES");
+            anyhow::ensure!(max < u64::MAX, "invalid ZWORD_MAX_PDB_BYTES");
             Ok(max)
         }
         Err(std::env::VarError::NotPresent) => Ok(MAX_PDB_FILE_BYTES),
@@ -154,7 +154,6 @@ fn identity_json(identity: &DebugIdentity) -> Value {
     value
 }
 
-
 /// A file read in the ranges a parser asks for (each range read once and
 /// kept), within [`MAX_DEBUG_FILE_BYTES`].
 type CachedFile = object::read::ReadCache<fs::File>;
@@ -186,7 +185,7 @@ pub fn debug_file_limit(file: &mut fs::File) -> Result<u64> {
 
 /// The SHA-256 of a file (hexadecimal), its size and its first 16 bytes,
 /// read in pieces.
-fn digest_file(file: &mut fs::File, path: &Path) -> Result<(String, usize, Vec<u8>)> {
+fn digest_file(file: &mut fs::File, path: &Path) -> Result<(String, u64, Vec<u8>)> {
     file.seek(SeekFrom::Start(0))?;
     let length = file.metadata()?.len();
     let max = debug_file_limit(file)?;
@@ -200,7 +199,7 @@ fn digest_file(file: &mut fs::File, path: &Path) -> Result<(String, usize, Vec<u
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 16];
     let mut head = Vec::new();
-    let mut size = 0usize;
+    let mut size = 0u64;
     loop {
         let read = reader.read(&mut buffer)?;
         if read == 0 {
@@ -211,9 +210,9 @@ fn digest_file(file: &mut fs::File, path: &Path) -> Result<(String, usize, Vec<u
             head.extend_from_slice(&buffer[..take]);
         }
         hasher.update(&buffer[..read]);
-        size += read;
+        size += read as u64;
     }
-    anyhow::ensure!(size as u64 == length, "{} changed while hashing", path.display());
+    anyhow::ensure!(size == length, "{} changed while hashing", path.display());
     Ok((hex(&hasher.finalize()), size, head))
 }
 
@@ -685,7 +684,10 @@ pub fn load_debug_info_with_display(
                 }));
             }
             let max = max_pdb_file_bytes()?;
-            anyhow::ensure!(debug_source.metadata()?.len() <= max, "PDB exceeds the {max}-byte limit");
+            anyhow::ensure!(
+                debug_source.metadata()?.len() <= max,
+                "PDB exceeds the {max}-byte limit"
+            );
             Some(match pdb::identity_file(&mut debug_source) {
                 Ok(identity) => identity,
                 Err(message) => {

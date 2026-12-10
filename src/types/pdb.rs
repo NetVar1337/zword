@@ -10,15 +10,16 @@
 //! What is not read is said in `DebugInfo::problems`.
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::cell::RefCell;
 
 trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
 const MAX_STREAM_READ_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_DIRECTORY_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
 use crate::types::model::{
     DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
@@ -397,7 +398,10 @@ impl<'a> Msf<'a> {
     fn parse_reader(reader: impl Read + Seek + 'a, file_len: u64) -> Result<Msf<'a>, String> {
         let mut file = RefCell::new(Box::new(reader) as Box<dyn ReadSeek + 'a>);
         let mut header = Vec::new();
-        file.get_mut().take(56).read_to_end(&mut header).map_err(|e| e.to_string())?;
+        file.get_mut()
+            .take(56)
+            .read_to_end(&mut header)
+            .map_err(|e| e.to_string())?;
         let file_head = header.as_slice();
         if file_head.starts_with(MSF2_MAGIC) {
             return Err(
@@ -432,6 +436,11 @@ impl<'a> Msf<'a> {
                 "PDB stream directory of {dir_bytes} bytes is larger than the file"
             ));
         }
+        if (dir_bytes as u64) + (bs as u64) > MAX_DIRECTORY_INDEX_BYTES as u64 {
+            return Err(format!(
+                "PDB stream directory exceeds the {MAX_DIRECTORY_INDEX_BYTES}-byte index budget"
+            ));
+        }
         let dir_blocks = (dir_bytes as usize).div_ceil(bs);
         if dir_blocks > bs / 4 {
             return Err(format!(
@@ -446,18 +455,15 @@ impl<'a> Msf<'a> {
             num_blocks,
             streams: Vec::new(),
         };
-        let map = msf
-            .block(map_addr)
+        let mut map = vec![0; bs];
+        msf.read_block(map_addr, &mut map)
             .ok_or_else(|| format!("PDB block map block {map_addr} is outside the file"))?;
-        let mut dir = Vec::with_capacity(dir_bytes as usize);
+        let mut dir = vec![0; dir_bytes as usize];
         let mut mc = Cur::new(&map);
-        for _ in 0..dir_blocks {
+        for chunk in dir.chunks_mut(bs) {
             let b = mc.u32().ok_or("PDB block map is truncated")?;
-            let blk = msf
-                .block(b)
+            msf.read_block(b, chunk)
                 .ok_or_else(|| format!("PDB stream directory block {b} is outside the file"))?;
-            let need = (dir_bytes as usize - dir.len()).min(bs);
-            dir.extend_from_slice(blk.get(..need).unwrap_or(&[]));
         }
         let mut dc = Cur::new(&dir);
         let n = dc.u32().ok_or("PDB stream directory is empty")? as usize;
@@ -466,6 +472,17 @@ impl<'a> Msf<'a> {
                 "PDB stream directory claims {n} streams, more than it can hold"
             ));
         }
+        let per_stream =
+            std::mem::size_of::<u32>() + std::mem::size_of::<Option<(u32, Vec<u32>)>>();
+        let mut index_bytes = n
+            .checked_mul(per_stream)
+            .and_then(|bytes| bytes.checked_add(dir.len() + map.len()))
+            .filter(|&bytes| bytes <= MAX_DIRECTORY_INDEX_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "PDB stream directory exceeds the {MAX_DIRECTORY_INDEX_BYTES}-byte index budget"
+                )
+            })?;
         let mut sizes = Vec::with_capacity(n);
         for _ in 0..n {
             sizes.push(dc.u32().ok_or("PDB stream directory is truncated")?);
@@ -482,6 +499,10 @@ impl<'a> Msf<'a> {
                     "PDB stream {i} of {size} bytes needs more block numbers than the directory holds"
                 ));
             }
+            index_bytes = nb.checked_mul(std::mem::size_of::<u32>())
+                .and_then(|bytes| index_bytes.checked_add(bytes))
+                .filter(|&bytes| bytes <= MAX_DIRECTORY_INDEX_BYTES)
+                .ok_or_else(|| format!("PDB stream directory exceeds the {MAX_DIRECTORY_INDEX_BYTES}-byte index budget"))?;
             let mut blocks = Vec::with_capacity(nb);
             for _ in 0..nb {
                 blocks.push(dc.u32().ok_or("PDB stream directory is truncated")?);
@@ -492,19 +513,18 @@ impl<'a> Msf<'a> {
         Ok(msf)
     }
 
-    fn block(&self, i: u32) -> Option<Vec<u8>> {
-        if i >= self.num_blocks {
+    fn read_block(&self, i: u32, out: &mut [u8]) -> Option<()> {
+        if i >= self.num_blocks || out.len() > self.block_size {
             return None;
         }
         let start = u64::from(i).checked_mul(self.block_size as u64)?;
         if start.checked_add(self.block_size as u64)? > self.file_len {
             return None;
         }
-        let mut bytes = vec![0; self.block_size];
         let mut file = self.file.borrow_mut();
         file.seek(SeekFrom::Start(start)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
+        file.read_exact(out).ok()?;
+        Some(())
     }
 
     fn present(&self, i: usize) -> bool {
@@ -533,24 +553,20 @@ impl<'a> Msf<'a> {
                 "stream {i} claims {size} bytes, more than the file"
             ));
         }
-        let bytes_read = (size as u64).div_ceil(self.block_size as u64)
-            .saturating_mul(self.block_size as u64);
-        let total = self.stream_bytes.get().checked_add(bytes_read)
+        let bytes_read = size as u64;
+        let total = self
+            .stream_bytes
+            .get()
+            .checked_add(bytes_read)
             .ok_or("PDB stream read budget exceeded")?;
         if total > MAX_STREAM_READ_BYTES {
             return Err("PDB stream read budget exceeded".into());
         }
         self.stream_bytes.set(total);
-        let mut out = Vec::with_capacity(size);
-        for &b in blocks {
-            if out.len() == size {
-                break;
-            }
-            let blk = self
-                .block(b)
+        let mut out = vec![0; size];
+        for (&b, chunk) in blocks.iter().zip(out.chunks_mut(self.block_size)) {
+            self.read_block(b, chunk)
                 .ok_or_else(|| format!("stream {i} block {b} is outside the file"))?;
-            let need = (size - out.len()).min(self.block_size);
-            out.extend_from_slice(blk.get(..need).unwrap_or(&[]));
         }
         Ok(out)
     }
@@ -2230,10 +2246,13 @@ pub fn read_file(
     machine: Machine,
     limits: &DebugLimits,
 ) -> DebugInfo {
-    let parsed = file.metadata().map_err(|e| e.to_string()).and_then(|metadata| {
-        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        Msf::parse_reader(file, metadata.len())
-    });
+    let parsed = file
+        .metadata()
+        .map_err(|e| e.to_string())
+        .and_then(|metadata| {
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            Msf::parse_reader(file, metadata.len())
+        });
     read_msf(parsed, layout, machine, limits, MAX_TOTAL_TYPE_NODES)
 }
 
@@ -2472,7 +2491,8 @@ fn read_msf(
     if let Some(d) = &dbi {
         match parse_modules(&dbi_bytes, d.modules.clone(), &mut ctx.conv.names_cut) {
             Ok(mods) => {
-                let module_budget = msf.file_len
+                let module_budget = msf
+                    .file_len
                     .saturating_mul(MODULE_BYTES_FACTOR)
                     .saturating_add(MODULE_BYTES_BASE);
                 let mut module_bytes = 0u64;
@@ -3671,14 +3691,20 @@ mod tests {
         use std::io::Write;
         let scratch = crate::strings::fixtures::Scratch::new("pdb-sparse-msf");
         let path = scratch.0.join("large.pdb");
-        let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap();
         let mut small = msf(&[None, Some(info_stream()), None, None]);
         let (dir, _) = dir_offset(&small);
         let far_block = (1u32 << 23) + 1;
         small[40..44].copy_from_slice(&(far_block + 1).to_le_bytes());
         small[dir + 20..dir + 24].copy_from_slice(&far_block.to_le_bytes());
         file.write_all(&small).unwrap();
-        file.seek(SeekFrom::Start(u64::from(far_block) * BS as u64)).unwrap();
+        file.seek(SeekFrom::Start(u64::from(far_block) * BS as u64))
+            .unwrap();
         let mut block = info_stream();
         block.resize(BS, 0);
         file.write_all(&block).unwrap();
@@ -3689,6 +3715,36 @@ mod tests {
         assert_eq!(parsed.identity.pdb_guid, Some([7; 16]));
         file.set_len(u64::from(far_block) * BS as u64 + 28).unwrap();
         assert!(identity_file(&mut file).unwrap_err().contains("truncated"));
+    }
+
+    #[test]
+    fn oversized_directory_and_stream_index_are_rejected() {
+        let mut header = msf(&[None, Some(info_stream())]);
+        header[32..36].copy_from_slice(&32768u32.to_le_bytes());
+        header[40..44].copy_from_slice(&4096u32.to_le_bytes());
+        header[44..48].copy_from_slice(&((MAX_DIRECTORY_INDEX_BYTES + 1) as u32).to_le_bytes());
+        let error = Msf::parse_reader(Cursor::new(&header), 4096 * 32768)
+            .err()
+            .unwrap();
+        assert!(error.contains("index budget"), "{error}");
+
+        let block_size = 32768usize;
+        let n = 3_500_000u32;
+        let dir_size = 4 + n as usize * 4;
+        let dir_blocks = dir_size.div_ceil(block_size);
+        let mut file = vec![0; (2 + dir_blocks) * block_size];
+        file[..MSF7_MAGIC.len()].copy_from_slice(MSF7_MAGIC);
+        file[32..36].copy_from_slice(&(block_size as u32).to_le_bytes());
+        file[40..44].copy_from_slice(&((2 + dir_blocks) as u32).to_le_bytes());
+        file[44..48].copy_from_slice(&(dir_size as u32).to_le_bytes());
+        file[52..56].copy_from_slice(&1u32.to_le_bytes());
+        for i in 0..dir_blocks {
+            let pos = block_size + 4 * i;
+            file[pos..pos + 4].copy_from_slice(&((i + 2) as u32).to_le_bytes());
+        }
+        file[2 * block_size..2 * block_size + 4].copy_from_slice(&n.to_le_bytes());
+        let error = Msf::parse(&file).err().unwrap();
+        assert!(error.contains("index budget"), "{error}");
     }
 
     fn rec(leaf: u16, body: &[u8]) -> Vec<u8> {

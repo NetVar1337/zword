@@ -354,10 +354,16 @@ struct Candidate<'a> {
 
 /// Read a candidate's identity from its own info and DBI streams.
 fn candidate_identity(file: &mut File) -> std::result::Result<([u8; 16], u32), (bool, String)> {
-    let length = file.metadata().map_err(|error| (false, error.to_string()))?.len();
+    let length = file
+        .metadata()
+        .map_err(|error| (false, error.to_string()))?
+        .len();
     let max = debug::max_pdb_file_bytes().map_err(|error| (false, error.to_string()))?;
     if length > max {
-        return Err((false, format!("{length} bytes; PDBs are limited to {max} bytes")));
+        return Err((
+            false,
+            format!("{length} bytes; PDBs are limited to {max} bytes"),
+        ));
     }
     let identity = pdb::identity_file(file)
         .map_err(|message| (message.starts_with("unsupported"), message))?;
@@ -944,7 +950,10 @@ mod tests {
         file.set_len((1u64 << 32) + 4096).unwrap();
         drop(file);
         let symbols = symbol_path(&[&root]);
-        let search = Search { symbols: Some(&symbols), ..Default::default() };
+        let search = Search {
+            symbols: Some(&symbols),
+            ..Default::default()
+        };
         let record = record();
         assert_eq!(locate(&record, &search).state, State::Matched);
         let mut wrong_guid = record.clone();
