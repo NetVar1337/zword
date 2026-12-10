@@ -408,7 +408,7 @@ const PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+image-sweep-v129");
 /// New PE x64 plans use tolerant discovery for exception tables of every size.
 const PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v138");
+    concat!(identity_version!(), "+image-sweep-v139");
 /// From v134: new sweeps of linked little-endian ARM32 ELF inputs
 /// (`ET_EXEC`, `ET_DYN`; v70 before), with IR schema 61 and the readable
 /// twin of the semantic row-85 dispatcher (ARM32 register transfers, table
@@ -3037,14 +3037,14 @@ fn prepare_sweep_plan<'a, T>(
                     stub_sections_and_padding: profile.discovery.as_deref()
                         == Some(STUB_PADDING_DISCOVERY),
                     user_starts: definitions.starts.clone(),
-                    pe_any_size_runtime_table: matches!(
-                        profile.name.as_str(),
-                        PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
-                            | PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE
-                    ),
+                    pe_runtime_table: if profile.name == PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE {
+                        crate::discovery::PeRuntimeTable::AnySize
+                    } else if profile.name == PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE {
+                        crate::discovery::PeRuntimeTable::LargeOnly
+                    } else {
+                        crate::discovery::PeRuntimeTable::Legacy
+                    },
                     pe_bounded_guard_config: profile.name
-                        == PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE,
-                    pe_tolerant_runtime_table: profile.name
                         == PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE,
                     arm32_elf_core: profile.name == ARM32_ELF_CORE_SWEEP_PROFILE,
                     macho_metadata_starts: profile.discovery.as_deref()
@@ -4238,7 +4238,8 @@ impl SweepRunner {
                 | ARM32_ELF_CORE_SWEEP_PROFILE
                 // ELF x86-64 as one-function commands analyze it, the jump
                 // tables of unoptimized code included.
-                | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE,
+                | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
+                | PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE,
             ) => AnalysisProfile::Current,
             // ELF x86-64 with the no-return closure and the PLT export
             // evidence (issue #25): `Current` without the jump tables of
@@ -4255,7 +4256,7 @@ impl SweepRunner {
             // limits reach, reads it whatever its size. On every other image
             // both are `Current`.
             Some(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE) => AnalysisProfile::PrePeAnySizeDirectory,
-            Some(PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE | PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE) => AnalysisProfile::PeAnySizeDirectory,
+            Some(PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE) => AnalysisProfile::PeAnySizeDirectory,
             // `Current` before PE x64 unwind records were read from
             // read-only code (v124). v121 is here for the x64 ranges of an
             // ARM64X image, saved as PE x86-64 graphs; its ARM64 graphs
@@ -8189,6 +8190,10 @@ mod tests {
         assert!(matches!(
             analysis_profile(PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE)?,
             AnalysisProfile::PeAnySizeDirectory
+        ));
+        assert!(matches!(
+            analysis_profile(PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE)?,
+            AnalysisProfile::Current
         ));
         assert!(matches!(
             analysis_profile(PE_X64_HANDLER_KIND_SWEEP_PROFILE)?,

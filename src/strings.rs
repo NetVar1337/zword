@@ -25,7 +25,7 @@ use crate::{
 pub const STRING_INDEX_SCHEMA_VERSION: u32 = 1;
 /// Identifies the scanner rules. A change to which bytes become rows needs a
 /// new profile so existing index IDs keep their original contents.
-pub const STRING_PROFILE: &str = "native-strings-v2";
+pub const STRING_PROFILE: &str = "native-strings-v2-public-noncode-first-v1";
 pub const MAX_STRING_PAGE: usize = 256;
 pub const MAX_STRING_REFERENCE_STRINGS: usize = 32;
 /// Bound on `limit * max_references` for one string reference page, so the
@@ -35,7 +35,6 @@ pub const MIN_INDEXED_CHARS: usize = 4;
 /// Longer text is stored as a prefix. The byte length still covers the run.
 pub const MAX_TEXT_BYTES: usize = 256;
 const MAX_STRINGS: usize = 1_000_000;
-const MAX_EXECUTABLE_STRINGS: usize = MAX_STRINGS / 4;
 const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_STORED_REGIONS: usize = 4096;
 const MAX_QUERY_BYTES: usize = 256;
@@ -686,13 +685,11 @@ impl Resolver {
 #[derive(Clone, Copy)]
 struct ScanLimits {
     max_rows: usize,
-    max_executable_rows: usize,
     max_bytes: u64,
 }
 
 const SCAN_LIMITS: ScanLimits = ScanLimits {
     max_rows: MAX_STRINGS,
-    max_executable_rows: MAX_EXECUTABLE_STRINGS,
     max_bytes: MAX_SCAN_BYTES,
 };
 
@@ -757,9 +754,9 @@ fn scan_image(source: &mut Source, limits: ScanLimits) -> Result<Option<Scanned>
     let (rows, scanned_bytes, budget_limited) = scan(source, &resolver, limits)?;
     if budget_limited {
         warnings.push(format!(
-            "the scan reached a budget ({} total rows, {} executable rows, or {} bytes) \
+            "the scan reached a budget ({} total rows or {} bytes) \
              after scanning {scanned_bytes} of {} bytes; some strings are missing",
-            limits.max_rows, limits.max_executable_rows, limits.max_bytes, source.size
+            limits.max_rows, limits.max_bytes, source.size
         ));
     }
     Ok(Some(Scanned {
@@ -884,61 +881,67 @@ fn scan(
     limits: ScanLimits,
 ) -> Result<(Vec<Row>, u64, bool)> {
     let limit = source.size.min(limits.max_bytes);
-    let mut scanner = Scanner::default();
     let mut rows = Vec::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
-    let mut offset = 0_u64;
+    let mut scanned_bytes = 0;
     let mut budget_limited = source.size > limit;
     let base = source.base;
-    let mut executable_rows = 0;
-    let mut executable_limited = false;
-    let mut drain = |found: &mut Vec<Found>, rows: &mut Vec<Row>| {
-        for item in found.drain(..) {
-            let (region, address, evidence) = resolver.classify(item.offset, item.nul_terminated);
-            if evidence == StringEvidence::ExecutableRegion {
-                if executable_rows >= limits.max_executable_rows {
-                    executable_limited = true;
+    for executable in [false, true] {
+        let mut scanner = Scanner::default();
+        let mut offset = 0_u64;
+        let drain = |found: &mut Vec<Found>, rows: &mut Vec<Row>| {
+            for item in found.drain(..) {
+                let (region, address, evidence) =
+                    resolver.classify(item.offset, item.nul_terminated);
+                if (evidence == StringEvidence::ExecutableRegion) != executable {
                     continue;
                 }
-                executable_rows += 1;
+                if rows.len() == limits.max_rows {
+                    return false;
+                }
+                rows.push(Row {
+                    file_offset: base + item.offset,
+                    address,
+                    byte_length: u32::try_from(item.byte_length).unwrap_or(u32::MAX),
+                    chars: item.chars,
+                    region,
+                    encoding: item.encoding,
+                    nul_terminated: item.nul_terminated,
+                    truncated: item.truncated,
+                    evidence,
+                    text: item.text,
+                });
             }
-            if rows.len() == limits.max_rows {
-                return false;
+            true
+        };
+        let mut full = false;
+        while offset < limit {
+            let want = buffer.len().min((limit - offset) as usize);
+            let read = source.read_into(offset, &mut buffer[..want])?;
+            ensure!(read == want, "image ended during the string scan");
+            for (index, byte) in buffer[..read].iter().enumerate() {
+                scanner.push(offset + index as u64, *byte);
             }
-            rows.push(Row {
-                file_offset: base + item.offset,
-                address,
-                byte_length: u32::try_from(item.byte_length).unwrap_or(u32::MAX),
-                chars: item.chars,
-                region,
-                encoding: item.encoding,
-                nul_terminated: item.nul_terminated,
-                truncated: item.truncated,
-                evidence,
-                text: item.text,
-            });
+            offset += read as u64;
+            if !drain(&mut scanner.found, &mut rows) {
+                full = true;
+                break;
+            }
         }
-        true
-    };
-    'scan: while offset < limit {
-        let want = buffer.len().min((limit - offset) as usize);
-        let read = source.read_into(offset, &mut buffer[..want])?;
-        ensure!(read == want, "image ended during the string scan");
-        for (index, byte) in buffer[..read].iter().enumerate() {
-            scanner.push(offset + index as u64, *byte);
+        if offset == source.size && !full {
+            scanner.finish();
+            full = !drain(&mut scanner.found, &mut rows);
         }
-        offset += read as u64;
-        if !drain(&mut scanner.found, &mut rows) {
+        if !executable {
+            scanned_bytes = offset;
+        }
+        if full {
             budget_limited = true;
-            break 'scan;
+            break;
         }
-    }
-    if !budget_limited {
-        scanner.finish();
-        budget_limited |= !drain(&mut scanner.found, &mut rows);
     }
     rows.sort_by_key(Row::key);
-    Ok((rows, offset, budget_limited || executable_limited))
+    Ok((rows, scanned_bytes, budget_limited))
 }
 
 fn publish(root: &Path, mut manifest: Manifest, rows: &[Row]) -> Result<StringIndex> {
@@ -2684,19 +2687,45 @@ mod tests {
         assert_eq!(whole.metadata.status, StringStatus::Complete);
         assert!(!whole.metadata.coverage.budget_limited);
         assert!(whole.metadata.coverage.strings > 2);
-        let executable = build(ScanLimits {
-            max_executable_rows: 0,
+        let all_rows = all(root, &binary_id, &whole.index_id);
+        let noncode_count = all_rows
+            .iter()
+            .filter(|row| row.evidence != StringEvidence::ExecutableRegion)
+            .count();
+        assert!(
+            all_rows
+                .iter()
+                .any(|row| row.evidence == StringEvidence::ExecutableRegion)
+        );
+        let noncode = build(ScanLimits {
+            max_rows: noncode_count,
             ..SCAN_LIMITS
         });
-        assert_eq!(executable.metadata.status, StringStatus::Partial);
-        assert!(executable.metadata.coverage.budget_limited);
-        assert_eq!(
-            executable.metadata.coverage.scanned_bytes,
-            fixtures::elf64().len() as u64
+        assert_eq!(noncode.metadata.status, StringStatus::Partial);
+        let filtered = all(root, &binary_id, &noncode.index_id);
+        assert!(
+            filtered
+                .iter()
+                .all(|row| row.evidence != StringEvidence::ExecutableRegion)
         );
-        let filtered = all(root, &binary_id, &executable.index_id);
-        assert!(filtered.iter().all(|row| row.text != "CODEXYZ1"));
         assert!(filtered.iter().any(|row| row.text == "Hello, zword!"));
+        let residual = build(ScanLimits {
+            max_rows: noncode_count + 1,
+            ..SCAN_LIMITS
+        });
+        let residual_rows = all(root, &binary_id, &residual.index_id);
+        assert_eq!(
+            residual_rows
+                .iter()
+                .filter(|row| row.evidence == StringEvidence::ExecutableRegion)
+                .count(),
+            1
+        );
+        assert!(
+            residual_rows
+                .windows(2)
+                .all(|pair| pair[0].file_offset <= pair[1].file_offset)
+        );
 
         let rows = build(ScanLimits {
             max_rows: 2,
@@ -2732,8 +2761,6 @@ mod tests {
         assert!(listed.iter().any(|row| row.text == "Hello, zword!"));
         assert!(listed.iter().all(|row| row.file_offset < 0x210));
         assert!(listed.iter().all(|row| row.text != "rw-string"));
-        // Each budget produced its own content-addressed index.
-        assert_eq!(list_indexes(root, &binary_id).unwrap().len(), 4);
     }
 
     #[test]

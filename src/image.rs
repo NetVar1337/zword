@@ -3461,7 +3461,14 @@ impl Image {
             let (offset, available) = sections
                 .pe_file_range_at(rva)
                 .context("PE load configuration outside section data")?;
-            let size = available.min(config.size.get(endian)).min(0x94);
+            let header = bounded
+                .read_bytes_at(u64::from(offset), u64::from(available.min(4)))
+                .map_err(|_| anyhow!("PE load configuration outside the file"))?;
+            let declared = header
+                .get(..4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four bytes")))
+                .unwrap_or(0);
+            let size = available.min(declared).min(0x94);
             bounded
                 .read_bytes_at(u64::from(offset), u64::from(size))
                 .map_err(|_| anyhow!("PE load configuration outside the file"))?
@@ -3723,23 +3730,7 @@ impl Image {
         self.runtime_function_rows(limit, RuntimeUnwindRead::Fragments)
     }
 
-    /// [`Self::runtime_function_starts`] under `PeUnwindRule::any_size`, for
-    /// discovery of a PE32+ x64 image whose exception directory is larger
-    /// than the readers of sweep v124 read in full
-    /// ([`Self::pe_x64_large_exception_directory`]). Every other image reads
-    /// its rows as `runtime_function_starts` does.
     pub(crate) fn runtime_function_starts_any_size(
-        &self,
-        limit: usize,
-    ) -> Result<Option<RuntimeStarts>> {
-        if !self.pe_x64_large_exception_directory() {
-            return self.runtime_function_starts(limit);
-        }
-        self.runtime_function_rows(limit, RuntimeUnwindRead::FragmentsAnySize)
-    }
-
-    /// Discovery that retains valid PE exception rows at any table size.
-    pub(crate) fn runtime_function_starts_tolerant(
         &self,
         limit: usize,
     ) -> Result<Option<RuntimeStarts>> {
@@ -10358,7 +10349,7 @@ mod tests {
             (0x188 + 40 + 8, size),     // .rdata VirtualSize
             (0x188 + 40 + 16, size),    // .rdata SizeOfRawData
             (0x98 + 112 + 10 * 8, 0x2000),
-            (0x98 + 112 + 10 * 8 + 4, 0x94),
+            (0x98 + 112 + 10 * 8 + 4, 4), // short directory, full structure
             (0x400, 0x94),         // load configuration Size
             (0x400 + 0x90, 0x500), // guard flags
             (0x500, 0x1000),       // first CFG target: .text
@@ -10367,6 +10358,11 @@ mod tests {
         }
         bytes[0x480..0x488].copy_from_slice(&0x140002100u64.to_le_bytes());
         bytes[0x488..0x490].copy_from_slice(&1u64.to_le_bytes());
+        let mut short_structure = bytes.clone();
+        short_structure[0x400..0x404].copy_from_slice(&0x90u32.to_le_bytes());
+        let short =
+            Image::open_snapshot_bytes(Path::new("short-guard.dll"), short_structure.into())?;
+        assert_eq!(short.pe_guard_cf_functions_bounded(1)?, (Vec::new(), false));
         let image = Image::open_snapshot_bytes(Path::new("guard.dll"), bytes.into())?;
         assert!(image.pe_guard_cf_functions(1).is_err());
         assert_eq!(
