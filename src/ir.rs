@@ -4064,25 +4064,13 @@ pub(crate) fn lift_function_with_leavew(
 }
 
 fn is_x86_leavew(record: &InstructionRecord, bitness: u32) -> bool {
-    let hex = record.bytes.as_bytes();
-    if record.flow != "next" || hex.len() < 2 || !hex[hex.len() - 2..].eq_ignore_ascii_case(b"c9") {
+    let bytes = record.bytes.as_slice();
+    if record.flow != "next" || bytes.last() != Some(&0xc9) || bytes.len() != record.size as usize {
         return false;
     }
-    let mut bytes = [0; 15];
-    let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
-        return false;
-    };
-    if length != record.size as usize || length == 0 || length > bytes.len() {
-        return false;
-    }
-    let instruction = Decoder::with_ip(
-        bitness,
-        &bytes[..length],
-        record.address,
-        DecoderOptions::NONE,
-    )
-    .decode();
-    instruction.len() == length && instruction.code() == iced_x86::Code::Leavew
+    let instruction =
+        Decoder::with_ip(bitness, bytes, record.address, DecoderOptions::NONE).decode();
+    instruction.len() == bytes.len() && instruction.code() == iced_x86::Code::Leavew
 }
 
 pub(crate) fn graph_has_x86_leavew(graph: &FunctionGraph) -> bool {
