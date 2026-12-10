@@ -116,7 +116,7 @@ struct Found {
     discovery: Discovery,
 }
 
-fn discover_bytes(bytes: &[u8], any_size: bool) -> Found {
+fn discover_bytes_with_tolerance(bytes: &[u8], any_size: bool, tolerant: bool) -> Found {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
         "zword-pe-any-size-discovery-{}-{}",
@@ -136,6 +136,7 @@ fn discover_bytes(bytes: &[u8], any_size: bool) -> Found {
             DiscoveryLimits::default(),
             DiscoveryPolicy {
                 pe_any_size_runtime_table: any_size,
+                pe_tolerant_runtime_table: tolerant,
                 ..DiscoveryPolicy::CURRENT
             },
         ),
@@ -143,6 +144,10 @@ fn discover_bytes(bytes: &[u8], any_size: bool) -> Found {
     drop(image);
     let _ = std::fs::remove_file(&path);
     found
+}
+
+fn discover_bytes(bytes: &[u8], any_size: bool) -> Found {
+    discover_bytes_with_tolerance(bytes, any_size, false)
 }
 
 /// The starts seeded from the exception directory.
@@ -199,6 +204,24 @@ fn a_row_whose_end_is_not_after_its_start_is_left_out_not_the_table() {
     assert_eq!(
         table_warnings(&legacy.discovery),
         ["runtime function table skipped: PE exception function range is reversed"]
+    );
+}
+
+#[test]
+fn small_reversed_table_retains_valid_rows_under_new_policy() {
+    let bytes = image(16, |ordinal, range| {
+        if ordinal == 4 {
+            range.1 = range.0 - 1;
+        }
+    });
+    let current = discover_bytes_with_tolerance(&bytes, true, true);
+    let legacy = discover_bytes(&bytes, true);
+    assert_eq!(table_seeds(&current.discovery).len(), 15);
+    assert!(table_seeds(&current.discovery).contains(&entry(15)));
+    assert!(table_seeds(&legacy.discovery).is_empty());
+    assert_eq!(
+        table_warnings(&current.discovery),
+        ["runtime function table rows not seeded: 1 empty or reversed, 0 sharing a start with one"]
     );
 }
 

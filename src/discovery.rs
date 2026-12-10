@@ -591,6 +591,10 @@ pub(crate) struct DiscoveryPolicy {
     /// after their start instead of skipping the whole table (sweep v129
     /// on). Every other image reads its rows as before.
     pub pe_any_size_runtime_table: bool,
+    /// Read PE control-flow guard configuration using a bounded field window.
+    pub pe_bounded_guard_config: bool,
+    /// Retain valid PE exception rows even in small tables.
+    pub pe_tolerant_runtime_table: bool,
     /// Read the Thumb-only core a linked ARM ELF declares in its own
     /// metadata (`Image::arm32_elf_core_mode`) as the mode of its function
     /// seeds and call targets (sweep v134 on).
@@ -618,6 +622,8 @@ impl DiscoveryPolicy {
         stub_sections_and_padding: true,
         user_starts: Vec::new(),
         pe_any_size_runtime_table: true,
+        pe_bounded_guard_config: false,
+        pe_tolerant_runtime_table: false,
         arm32_elf_core: true,
         macho_metadata_starts: false,
     };
@@ -1030,7 +1036,9 @@ fn discover_core(
                 .push(format!("R5900 .eh_frame discovery skipped: {error:#}")),
         }
     }
-    let runtime_starts = if policy.pe_any_size_runtime_table {
+    let runtime_starts = if policy.pe_tolerant_runtime_table {
+        image.runtime_function_starts_tolerant(limits.max_candidates)
+    } else if policy.pe_any_size_runtime_table {
         image.runtime_function_starts_any_size(limits.max_candidates)
     } else {
         image.runtime_function_starts(limits.max_candidates)
@@ -1183,7 +1191,12 @@ fn discover_core(
                 .warnings
                 .push(format!("PE export discovery skipped: {error:#}")),
         }
-        match image.pe_guard_cf_functions(limits.max_candidates) {
+        let guard_functions = if policy.pe_bounded_guard_config {
+            image.pe_guard_cf_functions_bounded(limits.max_candidates)
+        } else {
+            image.pe_guard_cf_functions(limits.max_candidates)
+        };
+        match guard_functions {
             Ok((entries, truncated)) => {
                 if truncated {
                     state
