@@ -3687,6 +3687,19 @@ mod tests {
     }
 
     #[test]
+    fn identity_rejects_an_advertised_unreadable_dbi() {
+        let bytes = msf(&[None, Some(info_stream()), None, Some(vec![0; 4])]);
+        let error = identity(&bytes).unwrap_err();
+        assert!(error.contains("DBI") || error.contains("stream"), "{error}");
+        let scratch = crate::strings::fixtures::Scratch::new("pdb-unreadable-dbi");
+        let path = scratch.0.join("unreadable.pdb");
+        std::fs::write(&path, bytes).unwrap();
+        let error = identity_file(&mut std::fs::File::open(path).unwrap()).unwrap_err();
+        assert!(error.contains("DBI") || error.contains("stream"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn sparse_msf_reads_stream_past_four_gib_and_rejects_truncation() {
         use std::io::Write;
         let scratch = crate::strings::fixtures::Scratch::new("pdb-sparse-msf");

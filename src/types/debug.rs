@@ -35,18 +35,6 @@ pub const MAX_DEBUG_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum PDB size hashed or pinned for an import.
 pub const MAX_PDB_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-/// Maximum PDB bytes to hash or copy, configurable by the operator.
-pub fn max_pdb_file_bytes() -> Result<u64> {
-    match std::env::var("ZWORD_MAX_PDB_BYTES") {
-        Ok(value) => {
-            let max: u64 = value.parse().context("invalid ZWORD_MAX_PDB_BYTES")?;
-            anyhow::ensure!(max < u64::MAX, "invalid ZWORD_MAX_PDB_BYTES");
-            Ok(max)
-        }
-        Err(std::env::VarError::NotPresent) => Ok(MAX_PDB_FILE_BYTES),
-        Err(error) => Err(error.into()),
-    }
-}
 /// Bytes of one decompressed DWARF section.
 const MAX_SECTION_BYTES: u64 = 1024 * 1024 * 1024;
 /// Decompressed bytes of all DWARF sections of one file together (TP-M1,
@@ -176,11 +164,11 @@ pub fn debug_file_limit(file: &mut fs::File) -> Result<u64> {
     let mut signature = Vec::new();
     (&mut *file).take(16).read_to_end(&mut signature)?;
     file.seek(SeekFrom::Start(0))?;
-    if signature.starts_with(b"Microsoft C/C++ ") {
-        max_pdb_file_bytes()
+    Ok(if signature.starts_with(b"Microsoft C/C++ ") {
+        MAX_PDB_FILE_BYTES
     } else {
-        Ok(MAX_DEBUG_FILE_BYTES)
-    }
+        MAX_DEBUG_FILE_BYTES
+    })
 }
 
 /// The SHA-256 of a file (hexadecimal), its size and its first 16 bytes,
@@ -683,10 +671,10 @@ pub fn load_debug_info_with_display(
                     "message": format!("a PDB describes a PE image; this binary is {}", target.format),
                 }));
             }
-            let max = max_pdb_file_bytes()?;
+            let length = debug_source.metadata()?.len();
             anyhow::ensure!(
-                debug_source.metadata()?.len() <= max,
-                "PDB exceeds the {max}-byte limit"
+                length <= MAX_PDB_FILE_BYTES,
+                "{path_shown} is {length} bytes; PDBs are limited to {MAX_PDB_FILE_BYTES} bytes"
             );
             Some(match pdb::identity_file(&mut debug_source) {
                 Ok(identity) => identity,
@@ -702,7 +690,7 @@ pub fn load_debug_info_with_display(
         } else {
             None
         };
-        let (sha256, size, head) = digest_file(&mut debug_source, debug_path)?;
+        let (sha256, size, head) = digest_file(&mut debug_source, Path::new(&path_shown))?;
         let limits = DebugLimits::default();
         let (info, file_identity, extra_problems) = if let Some(file_identity) = pdb_identity {
             if !request.force
@@ -1159,6 +1147,23 @@ mod section_budget_tests {
 mod pinned_tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn oversized_pdb_reports_the_shown_path_and_size() -> Result<()> {
+        use std::io::Write;
+        let scratch = crate::strings::fixtures::Scratch::new("oversized-debug-pdb");
+        let path = scratch.0.join("large.pdb");
+        let mut file = fs::File::create(&path)?;
+        file.write_all(b"Microsoft C/C++ ")?;
+        file.set_len(MAX_PDB_FILE_BYTES + 1)?;
+        drop(file);
+        let shown = Path::new("shown.pdb");
+        let error = digest_file(&mut fs::File::open(&path)?, shown).unwrap_err().to_string();
+        assert!(error.contains("shown.pdb"), "{error}");
+        assert!(error.contains(&(MAX_PDB_FILE_BYTES + 1).to_string()), "{error}");
+        assert!(!error.contains(&path.display().to_string()), "{error}");
+        Ok(())
+    }
 
     #[test]
     fn debug_digest_keeps_admitted_bytes_after_path_swap() -> Result<()> {

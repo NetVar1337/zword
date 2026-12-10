@@ -358,7 +358,7 @@ fn candidate_identity(file: &mut File) -> std::result::Result<([u8; 16], u32), (
         .metadata()
         .map_err(|error| (false, error.to_string()))?
         .len();
-    let max = debug::max_pdb_file_bytes().map_err(|error| (false, error.to_string()))?;
+    let max = debug::MAX_PDB_FILE_BYTES;
     if length > max {
         return Err((
             false,
@@ -664,7 +664,9 @@ fn try_auto_load(
         add_located(&mut value, &located);
         return Ok(Some(value));
     };
-    let pinned = store::pin_input_from_file(found.file, store_root, debug::max_pdb_file_bytes()?)?;
+    let length = found.file.metadata()?.len();
+    let pinned = store::pin_input_from_file(found.file, store_root, debug::MAX_PDB_FILE_BYTES)
+        .with_context(|| format!("pinning {} ({length} bytes)", found.path.display()))?;
     let writer = Writer {
         by: Source::Agent,
         author: Some(AUTHOR.to_owned()),
@@ -939,6 +941,7 @@ mod tests {
         assert_eq!(reply["path_basename"], "t64.pdb");
     }
 
+    #[cfg(unix)]
     #[test]
     fn large_sparse_candidate_checks_guid_and_age() {
         let scratch = Scratch::new("symbols-large-candidate");
@@ -962,6 +965,13 @@ mod tests {
         let mut wrong_age = record;
         wrong_age.age = wrong_age.age.wrapping_add(1);
         assert_eq!(locate(&wrong_age, &search).state, State::FoundMismatched);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(debug::MAX_PDB_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let located = locate(&wrong_age, &search);
+        let row = located.searched.iter().find(|row| row["result"] == "unreadable").unwrap();
+        assert!(row["path"].as_str().unwrap().ends_with("t64.pdb"));
+        assert!(row["reason"].as_str().unwrap().contains(&(debug::MAX_PDB_FILE_BYTES + 1).to_string()));
     }
 
     #[test]
