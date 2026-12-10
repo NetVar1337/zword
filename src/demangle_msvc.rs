@@ -265,6 +265,8 @@ fn parse(name: &str) -> Option<Parsed<'_>> {
 pub const MAX_PARAMS: usize = 64;
 /// Deepest nesting of pointers and function pointers read.
 const MAX_TYPE_DEPTH: usize = 16;
+/// Maximum type nodes allocated while reading one prototype.
+const MAX_TYPE_NODES: usize = 4096;
 
 /// The prototype a decorated function name states, as zword's type model
 /// spells it: the parameter types (with `this` first for a non-static
@@ -278,6 +280,10 @@ const MAX_TYPE_DEPTH: usize = 16;
 /// [`Reader::ty`]. A prototype is either read whole or not at all, so a
 /// caller never shows a guessed parameter.
 pub fn function_signature(name: &str, pointer_size: u32) -> Option<Signature> {
+    function_signature_with_limit(name, pointer_size, MAX_TYPE_NODES)
+}
+
+fn function_signature_with_limit(name: &str, pointer_size: u32, limit: usize) -> Option<Signature> {
     let parsed = parse(name)?;
     let (_, scopes) = parsed.leaf_and_scopes()?;
     let class = (!scopes.is_empty()).then(|| join(&scopes[1..], scopes[0]));
@@ -288,6 +294,7 @@ pub fn function_signature(name: &str, pointer_size: u32) -> Option<Signature> {
         types: Vec::new(),
         pointer_size,
         depth: 0,
+        remaining: limit,
     };
     // The function's access and kind.
     let (member, _virtual) = match reader.next()? {
@@ -309,8 +316,8 @@ pub fn function_signature(name: &str, pointer_size: u32) -> Option<Signature> {
             reader.at += 1;
         }
         this_const = match reader.next()? {
-            b'A' | b'C' => false,
-            b'B' | b'D' => true,
+            b'A' => false,
+            b'B' => true,
             _ => return None,
         };
     }
@@ -341,6 +348,7 @@ pub fn function_signature(name: &str, pointer_size: u32) -> Option<Signature> {
         calling_convention: Some(calling_convention.to_owned()),
     };
     if member {
+        reader.charge(if this_const { 3 } else { 2 })?;
         let class = Ty::Named {
             kind: DefKind::Struct,
             name: class?,
@@ -379,6 +387,7 @@ struct Reader<'a> {
     types: Vec<Ty>,
     pointer_size: u32,
     depth: usize,
+    remaining: usize,
 }
 
 fn base(name: &str, size: u32, encoding: Encoding) -> Ty {
@@ -390,6 +399,11 @@ fn base(name: &str, size: u32, encoding: Encoding) -> Ty {
 }
 
 impl<'a> Reader<'a> {
+    fn charge(&mut self, nodes: usize) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(nodes)?;
+        Some(())
+    }
+
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.at).copied()
     }
@@ -422,7 +436,11 @@ impl<'a> Reader<'a> {
                 b'B' => true,
                 _ => return None,
             };
-            return Some(qualify(self.ty()?, is_const, false));
+            let ty = self.ty()?;
+            if is_const {
+                self.charge(1)?;
+            }
+            return Some(qualify(ty, is_const, false));
         }
         self.ty()
     }
@@ -447,12 +465,16 @@ impl<'a> Reader<'a> {
                 }
                 digit @ b'0'..=b'9' => {
                     self.at += 1;
-                    params.push(self.types.get(usize::from(digit - b'0'))?.clone());
+                    let ty = self.types.get(usize::from(digit - b'0'))?;
+                    let nodes = type_nodes(ty);
+                    self.charge(nodes)?;
+                    params.push(self.types[usize::from(digit - b'0')].clone());
                 }
                 _ => {
                     let start = self.at;
                     let ty = self.ty()?;
                     if self.at - start > 1 && self.types.len() < 10 {
+                        self.charge(type_nodes(&ty))?;
                         self.types.push(ty.clone());
                     }
                     params.push(ty);
@@ -465,6 +487,7 @@ impl<'a> Reader<'a> {
     }
 
     fn ty(&mut self) -> Option<Ty> {
+        self.charge(1)?;
         self.depth += 1;
         if self.depth > MAX_TYPE_DEPTH {
             return None;
@@ -520,14 +543,8 @@ impl<'a> Reader<'a> {
                 self.named(DefKind::Enum)?
             }
             pointer @ (b'P' | b'Q' | b'R' | b'S' | b'A') => self.pointer(pointer == b'A')?,
-            b'$' => {
-                // `$$Q`: an rvalue reference. Other `$` codes (nullptr_t,
-                // template parameters, function types) are not read.
-                if self.next()? != b'$' || self.next()? != b'Q' {
-                    return None;
-                }
-                self.pointer(true)?
-            }
+            // The type model cannot distinguish rvalue from lvalue references.
+            b'$' => return None,
             _ => return None,
         })
     }
@@ -538,6 +555,7 @@ impl<'a> Reader<'a> {
     fn pointer(&mut self, reference: bool) -> Option<Ty> {
         if self.peek()? == b'6' {
             self.at += 1;
+            self.charge(1)?;
             let calling_convention = self.calling_convention()?;
             let ret = match self.return_type()? {
                 Ty::Void => None,
@@ -572,6 +590,9 @@ impl<'a> Reader<'a> {
         // An array pointee (`Y`) and member pointers are not read.
         if self.peek()? == b'Y' {
             return None;
+        }
+        if is_const || is_volatile {
+            self.charge(1)?;
         }
         let to = qualify(self.ty()?, is_const, is_volatile);
         Some(Ty::Pointer {
@@ -615,6 +636,18 @@ impl<'a> Reader<'a> {
             kind,
             name: join(scopes, leaf),
         })
+    }
+}
+
+fn type_nodes(ty: &Ty) -> usize {
+    1 + match ty {
+        Ty::Pointer { to, .. } => type_nodes(to),
+        Ty::Qualified { ty, .. } => type_nodes(ty),
+        Ty::Function(sig) => {
+            sig.ret.as_ref().map_or(0, type_nodes)
+                + sig.params.iter().map(|(_, ty)| type_nodes(ty)).sum::<usize>()
+        }
+        _ => 0,
     }
 }
 
@@ -893,6 +926,21 @@ mod tests {
         ] {
             assert_eq!(function_signature(name, 8), None, "{name}");
         }
+    }
+
+    #[test]
+    fn rejects_unrepresentable_qualifiers() {
+        assert!(function_signature("?f@@YAXAEAH@Z", 8).is_some());
+        assert_eq!(function_signature("?f@@YAX$$QEAH@Z", 8), None);
+        assert_eq!(function_signature("?f@C@@QECAHXZ", 8), None);
+        assert_eq!(function_signature("?f@C@@QEDAHXZ", 8), None);
+    }
+
+    #[test]
+    fn prototype_node_budget_includes_back_reference_copies() {
+        let name = "?f@@YAXPEAUS@@0@Z";
+        assert!(function_signature_with_limit(name, 8, 7).is_some());
+        assert_eq!(function_signature_with_limit(name, 8, 6), None);
     }
 
     #[test]

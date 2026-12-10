@@ -3548,17 +3548,17 @@ impl Context<'_> {
                 "a step of it continues past its constant, so it was left as printed",
             ));
         }
-        // A pointee with no known size (a struct a stripped PDB names but
-        // does not define) takes its byte step through `(char*)`, which
-        // adds bytes whatever the pointee is.
-        let element = self.pointer_element_size(&ty).map(i128::from);
+        let Some(element) = self.pointer_element_size(&ty) else {
+            return Some(StepAction::Unresolved(
+                "a step of it is through a pointer with no known element size, so it was left as printed",
+            ));
+        };
         let delta = sign * i128::from(constant);
         if delta == 0 {
             return None;
         }
-        if let Some(element) = element
-            && delta % element == 0
-        {
+        let element = i128::from(element);
+        if delta % element == 0 {
             let count = delta / element;
             let (mark, magnitude) = if count < 0 {
                 ('-', count.unsigned_abs())
@@ -4939,11 +4939,9 @@ mod tests {
         assert_eq!(shown[1], "    return (char*)out + 5;");
     }
 
-    /// A step of a pointer to a struct with no definition (a stripped PDB
-    /// names the class but not its layout) is a byte step, taken through
-    /// `(char*)` rather than left reading as a scaled step.
+    /// An unknown pointee size leaves the step unresolved.
     #[test]
-    fn a_step_of_an_undefined_pointee_is_taken_through_char_pointer() {
+    fn a_step_of_an_undefined_pointee_is_unresolved() {
         let set = signature_set("", "long add(const char *s, struct opaque *self)");
         let body = tokened(
             "    return rsi + 0x198;",
@@ -4955,8 +4953,8 @@ mod tests {
             ],
         );
         let (shown, summary) = shown_lines(&set, &[h3_header(), body], true);
-        assert_eq!(shown[1], "    return (char*)self + 0x198;");
-        assert!(summary["pointer_steps"]["unresolved"].is_null());
+        assert_eq!(shown[1], "    return self + 0x198;");
+        assert!(!summary["pointer_steps"]["unresolved"].as_array().unwrap().is_empty());
     }
 
     /// A prototype parameter without a name (a decorated C++ name states

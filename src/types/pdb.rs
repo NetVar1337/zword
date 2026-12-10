@@ -765,6 +765,11 @@ fn public_function(
     pointer_size: u32,
 ) -> PublicFunction {
     let signature = crate::demangle_msvc::function_signature(&raw, pointer_size);
+    let signature = signature.filter(|signature| {
+        others.iter().all(|name| {
+            crate::demangle_msvc::function_signature(name, pointer_size).as_ref() == Some(signature)
+        })
+    });
     let qualified = crate::demangle_msvc::qualified_name(&raw);
     let display =
         |name: &String| crate::demangle_msvc::qualified_name(name).unwrap_or_else(|| name.clone());
@@ -4124,6 +4129,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("g_count", 0x1080)]
         );
+    }
+
+    #[test]
+    fn folded_publics_require_matching_prototypes_for_all_names() {
+        let make = |others: &[&str]| {
+            public_function(
+                "?f@@YAHH@Z".to_owned(),
+                0x1000,
+                others.iter().map(|name| (*name).to_owned()).collect(),
+                8,
+            )
+        };
+        assert!(make(&["?g@@YAHH@Z"]).signature.is_some());
+        assert!(make(&["?g@@YAXH@Z"]).signature.is_none());
+        assert!(make(&["plain_name"]).signature.is_none());
+        let many = vec!["?g@@YAHH@Z"; MAX_ALIASES];
+        let mut many = many;
+        many.push("plain_name");
+        assert!(make(&many).signature.is_none());
     }
 
     // ---- security review 2026-12-02 ----
