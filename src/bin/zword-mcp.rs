@@ -21389,6 +21389,7 @@ mod tests {
                 "cil_sweep_progress",
                 "dex_sweep_progress",
                 "discover_tools",
+                "i64_inspect",
                 "inspect_dyld_image",
                 "inspect_fileset_image",
                 "inspect_wasm_function",
