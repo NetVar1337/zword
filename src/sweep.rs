@@ -8840,7 +8840,7 @@ mod tests {
     }
 
     #[test]
-    fn v116_is_the_default_for_pe_x64_and_earlier_profiles_keep_their_keys() -> Result<()> {
+    fn pe_x64_defaults_to_tolerant_discovery_and_earlier_profiles_keep_their_keys() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "zword-sweep-v112-{}-{}",
             std::process::id(),
@@ -8861,7 +8861,7 @@ mod tests {
         fs::write(&path, &bytes)?;
         let pe32 = snapshot_sweep_profile(&path).0;
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(picked, PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE);
+        assert_eq!(picked, PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE);
         assert_eq!(pe32, SWEEP_PROFILE);
         assert!(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE.ends_with("+image-sweep-v124"));
         assert!(is_sealed_profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE));
@@ -9049,7 +9049,7 @@ mod tests {
         let other = snapshot_sweep_profile(&path).0;
         let _ = fs::remove_dir_all(&root);
         assert_eq!(picked, PE_AARCH64_SWEEP_PROFILE);
-        assert_eq!(x64, PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE);
+        assert_eq!(x64, PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE);
         assert_eq!(other, SWEEP_PROFILE);
         assert!(PE_AARCH64_SWEEP_PROFILE.ends_with("+image-sweep-v121"));
         assert!(is_sealed_profile(PE_AARCH64_SWEEP_PROFILE));
