@@ -8526,7 +8526,7 @@ mod tests {
         let default = fixture.prepare();
         assert_eq!(
             default.sweep_id,
-            profile_id_for(limits, &newest_key(profile(v137)))?
+            profile_id_for(limits, &x86_leavew_key(profile(v137)))?
         );
         let v132_key = unoptimized_switches_newest_key(profile(v132));
         assert!(detached_semantic_keys(profile(v132)).any(|key| key == v132_key));
