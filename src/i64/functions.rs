@@ -64,7 +64,10 @@ fn dw(data: &[u8], pos: &mut usize) -> Result<u16> {
 }
 
 /// IDA-stated entry chunks from the `$ funcs` netnode, not inferred code.
-pub(super) fn inventory(records: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Value>> {
+pub(super) fn inventory_bounded(
+    records: &[(Vec<u8>, Vec<u8>)],
+    partial: &mut Vec<&'static str>,
+) -> Result<Vec<Value>> {
     let mut node = None;
     for (key, value) in records {
         if key == b"N$ funcs" {
@@ -103,12 +106,15 @@ pub(super) fn inventory(records: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Value>> {
         if flags & FUNC_TAIL != 0 {
             continue;
         }
-        ensure!(rows.len() < MAX_FUNCTIONS, "too many IDA functions");
+        if rows.len() == MAX_FUNCTIONS {
+            partial.push("function_count_limit");
+            break;
+        }
         ensure!(
             starts.insert(start, rows.len()).is_none(),
             "duplicate IDA function start"
         );
-        rows.push(json!({"start": format!("0x{start:x}"), "end": format!("0x{end:x}"), "flags": flags, "name": null, "origin": "ida_database"}));
+        rows.push(json!({"start": format!("0x{start:x}"), "end": format!("0x{end:x}"), "flags": flags, "name": null, "origin": "ida_database", "observation": "database_claim"}));
     }
 
     let mut name_bytes = 0usize;
@@ -128,7 +134,10 @@ pub(super) fn inventory(records: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Value>> {
         name_bytes = name_bytes
             .checked_add(name.len())
             .context("function names too large")?;
-        ensure!(name_bytes <= MAX_NAME_BYTES, "function names too large");
+        if name_bytes > MAX_NAME_BYTES {
+            partial.push("function_name_bytes_limit");
+            break;
+        }
         match std::str::from_utf8(name) {
             Ok(name) => rows[row]["name"] = json!(name),
             Err(_) => rows[row]["name_raw_base64"] = json!(STANDARD.encode(name)),
@@ -138,7 +147,11 @@ pub(super) fn inventory(records: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Value>> {
 }
 
 /// Names whose addresses are in IDA's stored address ranges.
-pub(super) fn names(records: &[(Vec<u8>, Vec<u8>)], ranges: &[super::Range]) -> Result<Vec<Value>> {
+pub(super) fn names_bounded(
+    records: &[(Vec<u8>, Vec<u8>)],
+    ranges: &[super::Range],
+    partial: &mut Vec<&'static str>,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut name_bytes = 0usize;
     for (key, value) in records {
@@ -150,14 +163,19 @@ pub(super) fn names(records: &[(Vec<u8>, Vec<u8>)], ranges: &[super::Range]) -> 
         if index == 0 || address >= ranges[index - 1].end {
             continue;
         }
-        ensure!(rows.len() < MAX_FUNCTIONS, "too many IDA address names");
+        if rows.len() == MAX_FUNCTIONS {
+            partial.push("address_name_count_limit");
+            break;
+        }
         let name = value.strip_suffix(&[0]).unwrap_or(value);
         name_bytes = name_bytes
             .checked_add(name.len())
             .context("address names too large")?;
-        ensure!(name_bytes <= MAX_NAME_BYTES, "address names too large");
-        let mut row =
-            json!({"address": format!("0x{address:x}"), "name": null, "origin": "ida_database"});
+        if name_bytes > MAX_NAME_BYTES {
+            partial.push("address_name_bytes_limit");
+            break;
+        }
+        let mut row = json!({"address": format!("0x{address:x}"), "name": null, "origin": "ida_database", "observation": "database_claim"});
         match std::str::from_utf8(name) {
             Ok(name) => row["name"] = json!(name),
             Err(_) => row["name_raw_base64"] = json!(STANDARD.encode(name)),
@@ -165,6 +183,16 @@ pub(super) fn names(records: &[(Vec<u8>, Vec<u8>)], ranges: &[super::Range]) -> 
         rows.push(row);
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+fn inventory(records: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Value>> {
+    inventory_bounded(records, &mut Vec::new())
+}
+
+#[cfg(test)]
+fn names(records: &[(Vec<u8>, Vec<u8>)], ranges: &[super::Range]) -> Result<Vec<Value>> {
+    names_bounded(records, ranges, &mut Vec::new())
 }
 
 #[cfg(test)]
@@ -217,6 +245,20 @@ mod tests {
         assert_eq!(rows[0]["address"], "0x10");
         assert_eq!(rows[0]["name"], "label");
         assert_eq!(rows[1]["name_raw_base64"], "/w==");
+    }
+
+    #[test]
+    fn address_name_cap_returns_partial_inventory() {
+        let records = vec![(key(0x10, b'N', None), b"label".to_vec()); MAX_FUNCTIONS + 1];
+        let ranges = vec![super::super::Range {
+            start: 0x10,
+            end: 0x11,
+            flags: vec![0],
+        }];
+        let mut partial = Vec::new();
+        let rows = names_bounded(&records, &ranges, &mut partial).unwrap();
+        assert_eq!(rows.len(), MAX_FUNCTIONS);
+        assert_eq!(partial, ["address_name_count_limit"]);
     }
 
     #[test]

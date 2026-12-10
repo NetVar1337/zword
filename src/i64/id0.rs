@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::collections::HashSet;
 
 // Limits apply to expanded keys as well as values, since prefix compression can
@@ -34,7 +34,7 @@ enum Item {
     Record(Vec<u8>, Vec<u8>),
 }
 
-pub(super) fn parse(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+pub(super) fn parse(data: &[u8]) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Option<&'static str>)> {
     ensure!(data.len() >= 64, "truncated ID0 header");
     ensure!(
         data.get(19..29) == Some(b"B-tree v2\0"),
@@ -49,20 +49,23 @@ pub(super) fn parse(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         "invalid ID0 page size"
     );
     ensure!(page_count < data.len() / page_size, "truncated ID0 pages");
-    ensure!(declared_records <= MAX_RECORDS, "too many ID0 records");
+    let mut partial = None;
     if root == 0 {
         ensure!(declared_records == 0, "missing ID0 root page");
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
 
     let mut pending = vec![Item::Page(root)];
     let mut visited = HashSet::new();
     let mut output = Vec::new();
     let mut output_bytes = 0usize;
-    while let Some(item) = pending.pop() {
+    'walk: while let Some(item) = pending.pop() {
         let page_index = match item {
             Item::Record(key, value) => {
-                ensure!(output.len() < MAX_RECORDS, "too many ID0 records");
+                if output.len() == MAX_RECORDS {
+                    partial = Some("id0_record_limit");
+                    break;
+                }
                 output.push((key, value));
                 continue;
             }
@@ -79,10 +82,10 @@ pub(super) fn parse(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let count = u16_at(page, 4)?;
         let min_offset = (count + 2) * 6;
         ensure!(min_offset <= page_size, "invalid ID0 page directory");
-        ensure!(
-            output.len() + pending.len() + count <= MAX_RECORDS + page_count,
-            "too many ID0 entries"
-        );
+        if output.len() + pending.len() + count > MAX_RECORDS + page_count {
+            partial = Some("id0_entry_limit");
+            break;
+        }
         let mut entries = Vec::with_capacity(count);
         let mut last_key = Vec::new();
         for i in 0..count {
@@ -100,10 +103,10 @@ pub(super) fn parse(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             output_bytes = output_bytes
                 .checked_add(key_len + value.len())
                 .context("ID0 output size overflow")?;
-            ensure!(
-                output_bytes <= MAX_OUTPUT_BYTES,
-                "ID0 output exceeds size limit"
-            );
+            if output_bytes > MAX_OUTPUT_BYTES {
+                partial = Some("id0_output_bytes_limit");
+                break 'walk;
+            }
             let mut key = Vec::with_capacity(key_len);
             key.extend_from_slice(&last_key[..indent]);
             key.extend_from_slice(suffix);
@@ -132,10 +135,7 @@ pub(super) fn parse(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             pending.push(Item::Page(preceding));
         }
     }
-    if output.len() > MAX_RECORDS {
-        bail!("too many ID0 records");
-    }
-    Ok(output)
+    Ok((output, partial))
 }
 
 #[cfg(test)]
@@ -177,7 +177,7 @@ mod tests {
         right[4..6].copy_from_slice(&1u16.to_le_bytes());
         entry(right, 0, 0, 100, b"c", b"three");
         assert_eq!(
-            parse(&data).unwrap(),
+            parse(&data).unwrap().0,
             vec![
                 (b"a\0".to_vec(), b"one".to_vec()),
                 (b"az".to_vec(), b"two".to_vec()),

@@ -1442,6 +1442,7 @@ struct State {
     sweep_jobs: Mutex<HashMap<SweepKey, Arc<SweepJob>>>,
     /// Pinned pages and whole-function answers already verified and served.
     results: Mutex<ResultCache>,
+    i64_inventory: Mutex<Option<(String, zword::i64::Inventory)>>,
     /// Send structuredContent in addition to the text block.
     structured_content: bool,
     /// The operator's local symbol directories (zword::types::symbols).
@@ -1776,6 +1777,7 @@ impl State {
             stack_cookie_checks: Mutex::new(HashMap::new()),
             sweep_jobs: Mutex::new(HashMap::new()),
             results: Mutex::new(ResultCache::default()),
+            i64_inventory: Mutex::new(None),
             structured_content: false,
             symbol_path: Default::default(),
             capsule_lease: None,
@@ -5652,7 +5654,7 @@ impl Zword {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Page IDA-stated functions, address names, local types, records, ranges or flags from an imported .i64 version 6 database. Some types retain encoded bytes instead of declarations. Observations are database-derived, not verified original executable bytes. Follow next_offset to continue."
+        description = "Page IDA database claims about functions, address names, local types, records, ranges or flags from an imported .i64 version 6 database. Function bounds and names may be IDA analysis or user edits, not verified facts about the original file. Some types retain encoded bytes instead of declarations. Follow next_offset to continue."
     )]
     async fn i64_inspect(
         &self,
@@ -5666,9 +5668,16 @@ impl Zword {
             Ok(limit) => limit,
             Err(error) => return failure(error),
         };
-        self.run(Lane::Heavy, None, Some(id.clone()), move |_, path| {
+        self.run(Lane::Heavy, None, Some(id.clone()), move |state, path| {
             let path = path.context("missing verified snapshot")?;
-            let mut result = zword::i64::query(
+            let mut cache = state
+                .i64_inventory
+                .lock()
+                .map_err(|_| anyhow::anyhow!("i64 inventory cache poisoned"))?;
+            if cache.as_ref().is_none_or(|(cached_id, _)| cached_id != &id) {
+                *cache = Some((id.clone(), zword::i64::Inventory::default()));
+            }
+            let mut result = cache.as_mut().unwrap().1.query(
                 &path,
                 request.section.as_deref().unwrap_or("ranges"),
                 request.offset.unwrap_or(0),
@@ -16050,36 +16059,99 @@ mod tests {
             state.pin_import_root()?;
             let service = Zword::new(Arc::new(state));
             let aliases = RefAliases::of(Zword::tool_router().get("i64_inspect").unwrap()).unwrap();
-            assert_eq!((aliases.path, aliases.image, aliases.read_only), (true, false, true));
+            assert_eq!(
+                (aliases.path, aliases.image, aliases.read_only),
+                (true, false, true)
+            );
             let mut args = json!({"path": "sample.i64"}).as_object().unwrap().clone();
-            assert!(service.resolve_ref_aliases(aliases, &mut args).await.is_err());
-            let imported = structured(service.import_artifact(Parameters(ImportRequest {
-                path: "sample.i64".into(),
-            })).await);
-            let id = imported["binary_id"].as_str().context("missing binary ID")?.to_owned();
+            assert!(
+                service
+                    .resolve_ref_aliases(aliases, &mut args)
+                    .await
+                    .is_err()
+            );
+            let imported = structured(
+                service
+                    .import_artifact(Parameters(ImportRequest {
+                        path: "sample.i64".into(),
+                    }))
+                    .await,
+            );
+            let id = imported["binary_id"]
+                .as_str()
+                .context("missing binary ID")?
+                .to_owned();
             let mut args = json!({"path": "sample.i64"}).as_object().unwrap().clone();
-            let resolved = service.resolve_ref_aliases(aliases, &mut args).await
-                .map_err(|error| anyhow::anyhow!("{error:?}"))?.context("missing resolution")?;
+            let resolved = service
+                .resolve_ref_aliases(aliases, &mut args)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?
+                .context("missing resolution")?;
             assert_eq!(resolved["binary_id"], id);
             fs::write(&source, b"changed")?;
-            let request = |section: Option<&str>, offset, limit| Parameters(I64InspectRequest {
-                binary_id: id.clone(), section: section.map(str::to_owned), offset, limit,
-            });
-            let mut expected = zword::i64::query(&store::open_snapshot(&service.state.store, &id)?, "ranges", 0, 100)?;
+            let request = |section: Option<&str>, offset, limit| {
+                Parameters(I64InspectRequest {
+                    binary_id: id.clone(),
+                    section: section.map(str::to_owned),
+                    offset,
+                    limit,
+                })
+            };
+            let mut expected = zword::i64::query(
+                &store::open_snapshot(&service.state.store, &id)?,
+                "ranges",
+                0,
+                100,
+            )?;
             expected["binary_id"] = json!(id);
-            assert_eq!(structured(service.i64_inspect(request(None, None, None)).await), expected);
-            let mut expected = zword::i64::query(&store::open_snapshot(&service.state.store, &id)?, "flags", 0, 1)?;
+            assert_eq!(
+                structured(service.i64_inspect(request(None, None, None)).await),
+                expected
+            );
+            let mut expected = zword::i64::query(
+                &store::open_snapshot(&service.state.store, &id)?,
+                "flags",
+                0,
+                1,
+            )?;
             expected["binary_id"] = json!(id);
-            assert_eq!(structured(service.i64_inspect(request(Some("flags"), Some(0), Some(1))).await), expected);
-            let types = structured(service.i64_inspect(request(Some("types"), None, None)).await);
+            assert_eq!(
+                structured(
+                    service
+                        .i64_inspect(request(Some("flags"), Some(0), Some(1)))
+                        .await
+                ),
+                expected
+            );
+            let types = structured(
+                service
+                    .i64_inspect(request(Some("types"), None, None))
+                    .await,
+            );
             assert_eq!(types["availability"], "no_til_section");
-            let names = structured(service.i64_inspect(request(Some("names"), None, None)).await);
+            let names = structured(
+                service
+                    .i64_inspect(request(Some("names"), None, None))
+                    .await,
+            );
             assert_eq!(names["rows"], json!([]));
-            let functions = service.i64_inspect(request(Some("functions"), None, None)).await;
-            assert_eq!(functions.is_error, Some(true));
-            assert_eq!(service.i64_inspect(request(None, None, Some(0))).await.structured_content.unwrap()["status"], "failed");
+            let functions = structured(
+                service
+                    .i64_inspect(request(Some("functions"), None, None))
+                    .await,
+            );
+            assert_eq!(functions["partial"], true);
+            assert_eq!(
+                service
+                    .i64_inspect(request(None, None, Some(0)))
+                    .await
+                    .structured_content
+                    .unwrap()["status"],
+                "failed"
+            );
             Ok(())
-        }.await;
+        }
+        .await;
         let _ = fs::remove_dir_all(root);
         result
     }

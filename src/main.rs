@@ -2789,8 +2789,21 @@ fn persisted_native_store(command: &mut Command) -> Option<&mut PathBuf> {
 fn run(command: Command) -> Result<()> {
     match command {
         Command::Firmware(command) => zword::raw_firmware_cli::run(command)?,
-        Command::I64Inspect { path, section, offset, limit } => {
-            println!("{}", serde_json::to_string(&zword::i64::query(&path, &section, offset, limit as usize)?)?);
+        Command::I64Inspect {
+            path,
+            section,
+            offset,
+            limit,
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string(&zword::i64::query(
+                    &path,
+                    &section,
+                    offset,
+                    limit as usize
+                )?)?
+            );
         }
         Command::Inspect(InspectArgs {
             path,

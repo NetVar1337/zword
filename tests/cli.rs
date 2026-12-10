@@ -78,23 +78,52 @@ fn i64_inspect_pages_the_database_without_modifying_it() {
     std::fs::write(&path, &data).unwrap();
     for (args, section, offset, limit) in [
         (vec![], "ranges", 0, 100),
-        (vec!["--section", "records", "--offset", "1", "--limit", "1"], "records", 1, 1),
-        (vec!["--section", "flags", "--limit", "256"], "flags", 0, 256),
+        (
+            vec!["--section", "records", "--offset", "1", "--limit", "1"],
+            "records",
+            1,
+            1,
+        ),
+        (
+            vec!["--section", "flags", "--limit", "256"],
+            "flags",
+            0,
+            256,
+        ),
         (vec!["--section", "names"], "names", 0, 100),
         (vec!["--section", "types"], "types", 0, 100),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_zword"))
-            .arg("i64-inspect").arg(&path).args(args).output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            .arg("i64-inspect")
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
         let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(answer, zword::i64::query(&path, section, offset, limit).unwrap());
+        assert_eq!(
+            answer,
+            zword::i64::query(&path, section, offset, limit).unwrap()
+        );
         if section == "types" {
             assert_eq!(answer["availability"], "no_til_section");
         }
     }
-    for args in [vec!["--section", "unknown"], vec!["--limit", "0"], vec!["--limit", "257"]] {
+    for args in [
+        vec!["--section", "unknown"],
+        vec!["--limit", "0"],
+        vec!["--limit", "257"],
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_zword"))
-            .arg("i64-inspect").arg(&path).args(args).output().unwrap();
+            .arg("i64-inspect")
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(!output.status.success());
     }
     assert_eq!(std::fs::read(&path).unwrap(), data);

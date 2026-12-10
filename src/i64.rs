@@ -25,14 +25,20 @@ pub use id1::Range;
 const MAX_SECTION_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Raw ID0 records and ID1 ranges from a version 6 64-bit database.
+#[derive(Default)]
 pub struct Database {
     pub records: Vec<(Vec<u8>, Vec<u8>)>,
     pub ranges: Vec<Range>,
+    partial: Option<&'static str>,
 }
 
 impl Database {
     /// Open a database without changing it or creating IDA work files.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_sections(path, true, true)
+    }
+
+    fn open_sections(path: &Path, need_id0: bool, need_id1: bool) -> Result<Self> {
         let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let file_len = file.metadata()?.len();
         let mut header = [0u8; 32];
@@ -54,119 +60,233 @@ impl Database {
             id0_offset != id1_offset,
             "overlapping IDA database sections"
         );
-        let id0 = read_section(&mut file, file_len, id0_offset).context("reading ID0 section")?;
-        let records = id0::parse(&id0).context("parsing ID0 section")?;
-        drop(id0);
-        let id1 = read_section(&mut file, file_len, id1_offset).context("reading ID1 section")?;
-        let ranges = id1::parse(&id1).context("parsing ID1 section")?;
-        Ok(Self { records, ranges })
-    }
-}
-
-/// Return a bounded page of raw data or IDA-stated function, name, and type inventory.
-/// These are IDA database observations, not verified original executable bytes.
-pub fn query(path: &Path, section: &str, offset: usize, limit: usize) -> Result<Value> {
-    ensure!(
-        matches!(
-            section,
-            "records" | "ranges" | "flags" | "functions" | "names" | "types"
-        ),
-        "unknown i64 section"
-    );
-    ensure!((1..=256).contains(&limit), "i64 page limit must be 1..=256");
-    if section == "types" {
-        let Some(til) = read_til(path)? else {
-            let mut page = inventory_page(section, Vec::new(), offset, limit)?;
-            page["availability"] = json!("no_til_section");
-            return Ok(page);
+        let (records, partial) = if need_id0 {
+            let id0 =
+                read_section(&mut file, file_len, id0_offset).context("reading ID0 section")?;
+            id0::parse(&id0).context("parsing ID0 section")?
+        } else {
+            (Vec::new(), None)
         };
-        let rows = types::inventory(&til).context("parsing TIL type inventory")?;
-        return inventory_page(section, rows, offset, limit);
+        let ranges = if need_id1 {
+            let id1 =
+                read_section(&mut file, file_len, id1_offset).context("reading ID1 section")?;
+            id1::parse(&id1).context("parsing ID1 section")?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            records,
+            ranges,
+            partial,
+        })
     }
-    let db = Database::open(path)?;
-    if section == "functions" {
-        return inventory_page(section, functions::inventory(&db.records)?, offset, limit);
-    }
-    if section == "names" {
-        return inventory_page(
-            section,
-            functions::names(&db.records, &db.ranges)?,
-            offset,
-            limit,
-        );
-    }
-    let total = match section {
-        "records" => db.records.len(),
-        "ranges" => db.ranges.len(),
-        "flags" => db.ranges.iter().map(|range| range.flags.len()).sum(),
-        _ => unreachable!(),
-    };
-    let start = offset.min(total);
-    let mut rows = Vec::new();
-    match section {
-        "records" => {
-            let mut size = 0usize;
-            for (key, value) in db.records.iter().skip(start).take(limit) {
-                let encoded_size = key.len().div_ceil(3) * 4 + value.len().div_ceil(3) * 4;
-                if !rows.is_empty() && size + encoded_size > 256 * 1024 {
-                    break;
-                }
-                size += encoded_size;
-                rows.push(json!({"key_base64": STANDARD.encode(key), "value_base64": STANDARD.encode(value)}));
-            }
-        }
-        "ranges" => {
-            for range in db.ranges.iter().skip(start).take(limit) {
-                rows.push(json!({"start": format!("0x{:x}", range.start), "end": format!("0x{:x}", range.end), "flags_count": range.flags.len()}));
-            }
-        }
-        "flags" => {
-            let mut skip = start;
-            for range in &db.ranges {
-                if skip >= range.flags.len() {
-                    skip -= range.flags.len();
-                    continue;
-                }
-                for (index, flag) in range
-                    .flags
-                    .iter()
-                    .enumerate()
-                    .skip(skip)
-                    .take(limit - rows.len())
-                {
-                    rows.push(json!({"address": format!("0x{:x}", range.start + index as u64), "flags": flag, "initialized": flag & 0x100 != 0, "byte": flag & 0xff}));
-                }
-                skip = 0;
-                if rows.len() == limit {
-                    break;
-                }
-            }
-        }
-        _ => unreachable!(),
-    }
-    let next = start + rows.len();
-    Ok(json!({
-        "source": "ida_database",
-        "observation": "database_derived_not_original_file",
-        "section": section,
-        "offset": start,
-        "total": total,
-        "next_offset": (next < total).then_some(next),
-        "rows": rows,
-    }))
 }
 
-fn inventory_page(section: &str, rows: Vec<Value>, offset: usize, limit: usize) -> Result<Value> {
+/// Lazily parsed inventory of one immutable database snapshot.
+#[derive(Default)]
+pub struct Inventory {
+    db: Database,
+    records_loaded: bool,
+    ranges_loaded: bool,
+    functions: Option<Vec<Value>>,
+    names: Option<Vec<Value>>,
+    types: Option<Vec<Value>>,
+    no_til: bool,
+    function_partial: Vec<&'static str>,
+    name_partial: Vec<&'static str>,
+}
+
+impl Inventory {
+    /// Query the same snapshot path throughout this inventory's lifetime.
+    pub fn query(
+        &mut self,
+        path: &Path,
+        section: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value> {
+        ensure!(
+            matches!(
+                section,
+                "records" | "ranges" | "flags" | "functions" | "names" | "types"
+            ),
+            "unknown i64 section"
+        );
+        ensure!((1..=256).contains(&limit), "i64 page limit must be 1..=256");
+        if section == "types" {
+            if self.types.is_none() && !self.no_til {
+                match read_til(path)? {
+                    Some(til) => {
+                        self.types =
+                            Some(types::inventory(&til).context("parsing TIL type inventory")?)
+                    }
+                    None => self.no_til = true,
+                }
+            }
+            if self.no_til {
+                let mut page = inventory_page(section, &[], offset, limit)?;
+                page["availability"] = json!("no_til_section");
+                return Ok(page);
+            }
+            return inventory_page(section, self.types.as_deref().unwrap(), offset, limit);
+        }
+        let need_id0 = matches!(section, "records" | "functions" | "names") && !self.records_loaded;
+        let need_id1 = matches!(section, "ranges" | "flags" | "names") && !self.ranges_loaded;
+        if need_id0 || need_id1 {
+            let parsed = Database::open_sections(path, need_id0, need_id1)?;
+            if need_id0 {
+                self.db.records = parsed.records;
+                self.db.partial = parsed.partial;
+                self.records_loaded = true;
+            }
+            if need_id1 {
+                self.db.ranges = parsed.ranges;
+                self.ranges_loaded = true;
+            }
+        }
+        let db = &self.db;
+        if section == "functions" {
+            if !db.records.iter().any(|(key, _)| key == b"N$ funcs") {
+                let mut page = inventory_page(section, &[], offset, limit)?;
+                let mut reasons = vec!["missing_$ funcs_netnode"];
+                reasons.extend(db.partial);
+                mark_partial(&mut page, &reasons);
+                return Ok(page);
+            }
+            if self.functions.is_none() {
+                self.functions = Some(functions::inventory_bounded(
+                    &db.records,
+                    &mut self.function_partial,
+                )?);
+            }
+            let mut page =
+                inventory_page(section, self.functions.as_deref().unwrap(), offset, limit)?;
+            let mut reasons = self.function_partial.clone();
+            reasons.extend(db.partial);
+            mark_partial(&mut page, &reasons);
+            return Ok(page);
+        }
+        if section == "names" {
+            if self.names.is_none() {
+                self.names = Some(functions::names_bounded(
+                    &db.records,
+                    &db.ranges,
+                    &mut self.name_partial,
+                )?);
+            }
+            let mut page = inventory_page(section, self.names.as_deref().unwrap(), offset, limit)?;
+            let mut reasons = self.name_partial.clone();
+            reasons.extend(db.partial);
+            mark_partial(&mut page, &reasons);
+            return Ok(page);
+        }
+        let total = match section {
+            "records" => db.records.len(),
+            "ranges" => db.ranges.len(),
+            "flags" => db.ranges.iter().map(|range| range.flags.len()).sum(),
+            _ => unreachable!(),
+        };
+        let start = offset.min(total);
+        let mut rows = Vec::new();
+        match section {
+            "records" => {
+                let mut size = 0usize;
+                for (key, value) in db.records.iter().skip(start).take(limit) {
+                    let encoded_size = key.len().div_ceil(3) * 4 + value.len().div_ceil(3) * 4;
+                    if !rows.is_empty() && size + encoded_size > 256 * 1024 {
+                        break;
+                    }
+                    size += encoded_size;
+                    rows.push(json!({"key_base64": STANDARD.encode(key), "value_base64": STANDARD.encode(value)}));
+                }
+            }
+            "ranges" => {
+                for range in db.ranges.iter().skip(start).take(limit) {
+                    rows.push(json!({"start": format!("0x{:x}", range.start), "end": format!("0x{:x}", range.end), "flags_count": range.flags.len()}));
+                }
+            }
+            "flags" => {
+                let mut skip = start;
+                for range in &db.ranges {
+                    if skip >= range.flags.len() {
+                        skip -= range.flags.len();
+                        continue;
+                    }
+                    for (index, flag) in range
+                        .flags
+                        .iter()
+                        .enumerate()
+                        .skip(skip)
+                        .take(limit - rows.len())
+                    {
+                        rows.push(json!({"address": format!("0x{:x}", range.start + index as u64), "flags": flag, "initialized": flag & 0x100 != 0, "byte": flag & 0xff}));
+                    }
+                    skip = 0;
+                    if rows.len() == limit {
+                        break;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        let next = start + rows.len();
+        let mut page = json!({
+            "source": "ida_database",
+            "observation": "database_derived_not_original_file",
+            "section": section,
+            "offset": start,
+            "total": total,
+            "next_offset": (next < total).then_some(next),
+            "rows": rows,
+        });
+        if section == "records" {
+            mark_partial(&mut page, &db.partial.into_iter().collect::<Vec<_>>());
+        }
+        Ok(page)
+    }
+}
+
+/// Return a bounded page of database observations.
+pub fn query(path: &Path, section: &str, offset: usize, limit: usize) -> Result<Value> {
+    Inventory::default().query(path, section, offset, limit)
+}
+
+fn mark_partial(page: &mut Value, reasons: &[&str]) {
+    if !reasons.is_empty() {
+        page["partial"] = json!(true);
+        page["partial_reasons"] = json!(reasons);
+    }
+}
+
+fn inventory_page(section: &str, rows: &[Value], offset: usize, limit: usize) -> Result<Value> {
     let total = rows.len();
     let start = offset.min(total);
     let mut page = Vec::new();
     let mut size = 0usize;
-    for row in rows.into_iter().skip(start).take(limit) {
-        let row_size = serde_json::to_vec(&row)?.len();
-        ensure!(
-            row_size <= 256 * 1024,
-            "i64 inventory row exceeds response size limit"
-        );
+    for mut row in rows.iter().skip(start).take(limit).cloned() {
+        let mut row_size = serde_json::to_vec(&row)?.len();
+        if row_size > 256 * 1024 {
+            if let Some(fields) = row.as_object_mut() {
+                for value in fields.values_mut() {
+                    if let Some(text) = value.as_str() {
+                        if text.len() > 16 * 1024 {
+                            let mut end = 16 * 1024;
+                            while !text.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            *value = json!(&text[..end]);
+                        }
+                    }
+                }
+                fields.insert("truncated".into(), json!(true));
+                fields.insert("reason".into(), json!("row_exceeds_response_size_limit"));
+            }
+            row_size = serde_json::to_vec(&row)?.len();
+            if row_size > 256 * 1024 {
+                row = json!({"truncated": true, "reason": "row_exceeds_response_size_limit"});
+                row_size = serde_json::to_vec(&row)?.len();
+            }
+        }
         if !page.is_empty() && size + row_size > 256 * 1024 {
             break;
         }
@@ -183,6 +303,15 @@ fn inventory_page(section: &str, rows: Vec<Value>, offset: usize, limit: usize) 
         "next_offset": (next < total).then_some(next),
         "rows": page,
     }))
+}
+
+/// Exercise the three section parsers directly in the defensive-input harness.
+#[doc(hidden)]
+pub fn fuzz_sections(data: &[u8]) -> bool {
+    let a = id0::parse(data).is_ok();
+    let b = id1::parse(data).is_ok();
+    let c = types::inventory(data).is_ok();
+    a || b || c
 }
 
 fn read_til(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -336,11 +465,42 @@ mod tests {
                 "no_til_section"
             );
             assert_eq!(query(path, "names", 0, 1).unwrap()["rows"], json!([]));
-            assert!(query(path, "functions", 0, 1).is_err());
+            assert_eq!(query(path, "functions", 0, 1).unwrap()["partial"], true);
             assert!(query(path, "flags", 0, 0).is_err());
             assert!(query(path, "flags", 0, 257).is_err());
             assert!(query(path, "other", 0, 1).is_err());
         });
+    }
+
+    #[test]
+    fn selects_sections_and_reuses_snapshot_inventory() {
+        let mut bytes = fixture();
+        bytes[105 + 19] = 0xff;
+        with_database(&bytes, |path| {
+            let mut inventory = Inventory::default();
+            assert_eq!(
+                inventory.query(path, "flags", 0, 1).unwrap()["rows"][0]["byte"],
+                0x90
+            );
+            assert!(inventory.query(path, "records", 0, 1).is_err());
+            std::fs::write(path, b"changed").unwrap();
+            assert_eq!(
+                inventory.query(path, "flags", 0, 1).unwrap()["rows"][0]["byte"],
+                0x90
+            );
+        });
+    }
+
+    #[test]
+    fn oversized_rows_are_truncated_without_losing_pagination() {
+        let rows = vec![
+            json!({"name": "a".repeat(300_000)}),
+            json!({"name": "next"}),
+        ];
+        let page = inventory_page("types", &rows, 0, 1).unwrap();
+        assert_eq!(page["rows"][0]["truncated"], true);
+        assert_eq!(page["rows"][0]["name"].as_str().unwrap().len(), 16 * 1024);
+        assert_eq!(page["next_offset"], 1);
     }
 
     #[test]
