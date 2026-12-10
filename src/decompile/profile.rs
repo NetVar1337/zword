@@ -4334,6 +4334,7 @@ mod tests {
             UNOPTIMIZED_SWITCHES_PROFILE_OFFSET,
             MBA_CARRY_ADD_PROFILE_OFFSET,
             LOADS_READ_ONCE_PROFILE_OFFSET,
+            X86_LEAVEW_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -4346,16 +4347,11 @@ mod tests {
         // Every combination of the offsets below the former 32-bit id with
         // none, all and each one of the layers from bit 32 to 43, and every
         // combination of those layers with none, all and each one of the
-        // offsets below; then each combination of the layers from bit 44 up
-        // (XOR-and-carry addition, loads read once) over none, all and each
-        // one of the offsets below with none, all and each one of the layers
-        // from bit 32 to 43. Every combination of all of them (2^25 per
-        // row, each twin made and kept for the life of the process) no
-        // longer fits in the memory of a test run, and the subsets of the
-        // layers from bit 32 up double with each layer, so the layers from
-        // bit 44 up take the fixed combinations only.
+        // offsets below. For bits 44 and above, combine the top layers with
+        // the fixed sets from each lower group rather than interning every
+        // possible profile for the life of the process.
         let low = LAZY_OFFSETS & 0xffff_ffff;
-        let newest = MBA_CARRY_ADD_PROFILE_OFFSET | LOADS_READ_ONCE_PROFILE_OFFSET;
+        let newest = LAZY_OFFSETS & !((1 << 44) - 1);
         let high = LAZY_OFFSETS & !0xffff_ffff & !newest;
         let subsets = |mask: ProfileId| {
             let mut all = Vec::new();
@@ -4517,6 +4513,10 @@ mod tests {
                 assert_eq!(
                     twin.passes.contains(PassSet::LOADS_READ_ONCE),
                     lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    has_x86_leavew(twin.id),
+                    lazy & X86_LEAVEW_PROFILE_OFFSET != 0
                 );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
