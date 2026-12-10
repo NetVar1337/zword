@@ -1916,8 +1916,20 @@ impl Context<'_> {
     fn function_name(&self, address: u64) -> Option<String> {
         if address == self.entry && self.signature_withheld {
             // The stored signature is not shown: its name must not rename
-            // the header either.
-            return None;
+            // the header either, unless a matched debug file gives it. Such
+            // a name is a symbol of the binary, evidence of its own that
+            // the prototype's types not fitting the text does not weaken
+            // (a stripped PDB names a function whose struct layouts it
+            // does not have).
+            let observed = self
+                .set
+                .get(store::SIGNATURE, &annotations::address_key(address))
+                .is_some_and(|entry| {
+                    store::provenance(self.set, &entry.value) == store::DEBUG_INFO
+                });
+            if !observed {
+                return None;
+            }
         }
         if self.set.function_name(address).is_some() {
             return None;
@@ -2030,17 +2042,19 @@ impl Context<'_> {
             .or(name)
             .map(|name| crate::ident::display(name).into_owned())
             .unwrap_or_else(|| original.to_owned());
-        // Parameter names as the body shows them.
+        // Parameter names as the body shows them. A parameter the
+        // prototype leaves unnamed (a decorated C++ name states no names)
+        // is printed as the body refers to it, its register.
         let mut shown_sig = sig.clone();
         if !counts_agree {
             shown_sig.params.truncate(covered);
         }
         for (index, (param, _)) in shown_sig.params.iter_mut().enumerate() {
             if let Some(register) = registers.get(index)
-                && self
-                    .vars
-                    .get(*register)
-                    .is_some_and(|var| var.name.as_deref() == Some(param.as_str()))
+                && self.vars.get(*register).is_some_and(|var| {
+                    var.name.as_deref() == Some(param.as_str())
+                        || (param.is_empty() && var.name.is_none())
+                })
             {
                 *param = self.display(register);
             }
@@ -4923,6 +4937,43 @@ mod tests {
         );
         let (shown, _) = shown_lines(&set, &[h3_header(), body], true);
         assert_eq!(shown[1], "    return (char*)out + 5;");
+    }
+
+    /// An unknown pointee size leaves the step unresolved.
+    #[test]
+    fn a_step_of_an_undefined_pointee_is_unresolved() {
+        let set = signature_set("", "long add(const char *s, struct opaque *self)");
+        let body = tokened(
+            "    return rsi + 0x198;",
+            &[
+                (4, 6, TokenKind::Keyword),
+                (11, 3, TokenKind::Param),
+                (15, 1, TokenKind::Operator),
+                (17, 5, TokenKind::Literal),
+            ],
+        );
+        let (shown, summary) = shown_lines(&set, &[h3_header(), body], true);
+        assert_eq!(shown[1], "    return self + 0x198;");
+        assert!(
+            !summary["pointer_steps"]["unresolved"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A prototype parameter without a name (a decorated C++ name states
+    /// none) is printed as the body refers to it.
+    #[test]
+    fn an_unnamed_prototype_parameter_keeps_its_register_name() {
+        let set = signature_set("", "long add(const char *, int)");
+        let body = tokened(
+            "    return rsi;",
+            &[(4, 6, TokenKind::Keyword), (11, 3, TokenKind::Param)],
+        );
+        let (shown, _) = shown_lines(&set, &[h3_header(), body], true);
+        assert_eq!(shown[0], "long add(const char *rdi, int rsi) {");
+        assert_eq!(shown[1], "    return rsi;");
     }
 
     /// `Add` of a wrapped negative constant is a negative step, and
