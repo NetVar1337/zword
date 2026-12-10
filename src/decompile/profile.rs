@@ -4367,6 +4367,7 @@ mod tests {
             MBA_CARRY_ADD_PROFILE_OFFSET,
             LOADS_READ_ONCE_PROFILE_OFFSET,
             X86_LEAVEW_PROFILE_OFFSET,
+            I386_LEAVEW_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -4545,6 +4546,10 @@ mod tests {
                 assert_eq!(
                     twin.passes.contains(PassSet::LOADS_READ_ONCE),
                     lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    has_i386_leavew(twin.id),
+                    lazy & I386_LEAVEW_PROFILE_OFFSET != 0
                 );
                 assert_eq!(
                     has_x86_leavew(twin.id),
