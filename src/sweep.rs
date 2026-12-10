@@ -928,22 +928,20 @@ fn i386_leavew_key(key: ProfileKey) -> ProfileKey {
 
 fn newest_key_for_snapshot(key: ProfileKey, path: &Path) -> ProfileKey {
     let mut header = [0u8; 20];
-    let x86 = File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .is_ok()
-        && ((header.starts_with(b"\x7fELF")
-            && header[4..6] == [2, 1]
-            && header[18..20] == [62, 0])
+    let Ok(mut file) = File::open(path) else {
+        return newest_key(key);
+    };
+    if file.read_exact(&mut header).is_err() {
+        return newest_key(key);
+    }
+    let x86 =
+        (header.starts_with(b"\x7fELF") && header[4..6] == [2, 1] && header[18..20] == [62, 0])
             || (header[..4] == object::macho::MH_MAGIC_64.to_le_bytes()
                 && header[4..8] == object::macho::CPU_TYPE_X86_64.0.to_le_bytes())
-            || (header.starts_with(b"MZ")
-                && matches!(
-                    key.name.as_str(),
-                    PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
-                )));
+            || (header.starts_with(b"MZ") && snapshot_pe32_plus_machine(&mut file) == Some(0x8664));
     let i386 =
         (header.starts_with(b"\x7fELF") && header[4..6] == [1, 1] && header[18..20] == [3, 0])
-            || (header.starts_with(b"MZ") && key.name == PE_I386_IMPORT_THUNKS_SWEEP_PROFILE)
+            || (header.starts_with(b"MZ") && snapshot_is_pe32_i386(&mut file))
             || header.starts_with(crate::xbe::MAGIC);
     if i386 {
         i386_leavew_key(key)
