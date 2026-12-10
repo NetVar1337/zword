@@ -799,7 +799,8 @@ static zw_state zw_effect(const char *name, zw_state s) {
     if (zw_starts(name, "x86_bit_count_")) return zw_x86_bit_count(name, bits, s);
     if (zw_starts(name, "aarch64_reverse_bits_")) return zw_a64_reverse_bits(bits, s);
     if (zw_starts(name, "x86_wide_multiply_") && (bits == 32 || bits == 64)) {
-        uint64_t m = zw_operand(s, ZW_HAS(rax) | ZW_HAS(rdx));
+        /* RAX is the implicit factor; RDX is an output, not an implicit input. */
+        uint64_t m = zw_operand(s, ZW_HAS(rax));
         if (zw_has(name, "signed")) {
             int128_t p = (int128_t)(int64_t)(uint64_t)zw_sign(bits, s.rax) * (int128_t)(int64_t)(uint64_t)zw_sign(bits, m);
             o.rax = (uint64_t)((zw_u128)p & zw_mask(bits));

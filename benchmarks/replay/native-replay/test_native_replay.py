@@ -1021,6 +1021,27 @@ int main(int argc, char **argv) {
 }
 """
 
+    def test_wide_multiply_reads_rdx_before_writing_the_high_half(self):
+        lines = ["uint64_t sub_1000(uint64_t rcx, uint64_t rdx) {",
+                 "    return __x86_wide_multiply_bits64(rax=rcx, rdx=rdx).rdx;",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_MS, str, set())
+        main = """
+struct zr_regs zr_entry;
+void zr_stop(const char *reason) { __builtin_trap(); }
+int main(void) {
+    return sub_1000(0, 0x204081022000000ULL) != 0 ||
+           sub_1000(0xffffffffffffffffULL, 3) != 2;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "multiply"
+            subprocess.run(["clang", "-O0", "-w", "-std=gnu11", "-x", "c", "-",
+                            "-I", str(HERE.parents[2] / "include"), "-I", str(HERE / "harness"),
+                            "-I", str(HERE / "shims"), "-o", str(exe)], input=unit.source + main,
+                           text=True, check=True)
+            subprocess.run([exe], check=True)
+
     def test_reverse_bits_and_bit_counts_that_stop(self):
         tmp = Path(tempfile.mkdtemp(prefix="zword-header-test-"))
         try:
