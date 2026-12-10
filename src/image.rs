@@ -10350,9 +10350,9 @@ mod tests {
             (0x188 + 40 + 16, size),    // .rdata SizeOfRawData
             (0x98 + 112 + 10 * 8, 0x2000),
             (0x98 + 112 + 10 * 8 + 4, 4), // short directory, full structure
-            (0x400, 0x94),         // load configuration Size
-            (0x400 + 0x90, 0x500), // guard flags
-            (0x500, 0x1000),       // first CFG target: .text
+            (0x400, 0x94),                // load configuration Size
+            (0x400 + 0x90, 0x500),        // guard flags
+            (0x500, 0x1000),              // first CFG target: .text
         ] {
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }

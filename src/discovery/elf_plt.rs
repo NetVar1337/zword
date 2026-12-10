@@ -600,7 +600,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::discovery::{DiscoveryLimits, DiscoveryPolicy, PeRuntimeTable, discover_with_policy};
+    use crate::discovery::{
+        DiscoveryLimits, DiscoveryPolicy, PeRuntimeTable, discover_with_policy,
+    };
 
     #[test]
     fn orbis_direct_jump_import_needs_matching_code_and_relocation() {
