@@ -1158,9 +1158,14 @@ mod pinned_tests {
         file.set_len(MAX_PDB_FILE_BYTES + 1)?;
         drop(file);
         let shown = Path::new("shown.pdb");
-        let error = digest_file(&mut fs::File::open(&path)?, shown).unwrap_err().to_string();
+        let error = digest_file(&mut fs::File::open(&path)?, shown)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("shown.pdb"), "{error}");
-        assert!(error.contains(&(MAX_PDB_FILE_BYTES + 1).to_string()), "{error}");
+        assert!(
+            error.contains(&(MAX_PDB_FILE_BYTES + 1).to_string()),
+            "{error}"
+        );
         assert!(!error.contains(&path.display().to_string()), "{error}");
         Ok(())
     }

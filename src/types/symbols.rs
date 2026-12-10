@@ -969,9 +969,18 @@ mod tests {
         file.set_len(debug::MAX_PDB_FILE_BYTES + 1).unwrap();
         drop(file);
         let located = locate(&wrong_age, &search);
-        let row = located.searched.iter().find(|row| row["result"] == "unreadable").unwrap();
+        let row = located
+            .searched
+            .iter()
+            .find(|row| row["result"] == "unreadable")
+            .unwrap();
         assert!(row["path"].as_str().unwrap().ends_with("t64.pdb"));
-        assert!(row["reason"].as_str().unwrap().contains(&(debug::MAX_PDB_FILE_BYTES + 1).to_string()));
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&(debug::MAX_PDB_FILE_BYTES + 1).to_string())
+        );
     }
 
     #[test]
