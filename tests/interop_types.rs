@@ -508,7 +508,7 @@ fn an_applied_struct_type_reaches_a_pointer_variable() {
     let id = plain["binary_id"].as_str().unwrap().to_owned();
     let text = plain["pseudocode"].as_str().unwrap();
     assert!(
-        text.contains("uint32_t *v1 = (uint32_t *)sub_2000(?)"),
+        text.contains("uint32_t *v1 = (uint32_t *)sub_2000(/* unknown arguments */)"),
         "{text}"
     );
     assert!(text.contains("v1[0xe] + v1[0xe]"), "{text}");
@@ -540,7 +540,7 @@ fn an_applied_struct_type_reaches_a_pointer_variable() {
     let typed = run(&store, &["decompile", &id, "0x1000"]);
     let text = typed["pseudocode"].as_str().unwrap();
     assert!(
-        text.contains("struct account *v1 = (struct account *)sub_2000(?)"),
+        text.contains("struct account *v1 = (struct account *)sub_2000(/* unknown arguments */)"),
         "{text}"
     );
     assert!(text.contains("return v1->balance + v1->balance;"), "{text}");

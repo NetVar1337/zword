@@ -2848,7 +2848,7 @@ impl Write for DigestingDocument {
 fn benchmark_line_bound_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var_os("ZWORD_BENCH_BOUND_SOURCE_LINES").is_some_and(|value| value == "1")
+        crate::bench_switch!("ZWORD_BENCH_BOUND_SOURCE_LINES").is_some_and(|value| value == "1")
     })
 }
 
@@ -3150,6 +3150,7 @@ mod callee_log {
         Callee, CalleeSource, MsvcX64Helper, ObjcArcRegister, Pe32ImportThunk, Prototype, Start,
     };
     use crate::decompile::library_types::BodySignature;
+    use crate::decompile::pair_results::SecondResult;
     use crate::decompile::return_uses::UnreadResult;
     use crate::ir::CallConvention;
 
@@ -3240,6 +3241,14 @@ mod callee_log {
         /// after the PE32 thunks, which are then written even when empty,
         /// only when there is one.
         msvc_x64_helpers: BTreeMap<u64, MsvcX64Helper>,
+        /// `CalleeSource::second_result` answers (the pair-results layer),
+        /// by function entry, as JSON. Encoded after the run-time routines,
+        /// which are then written even when empty, only when there is one.
+        second_results: BTreeMap<u64, String>,
+        /// `CalleeSource::closed_argument_reads` answers (the valid-C
+        /// layer), by callee entry. Encoded after the second results, which
+        /// are then written even when empty, only when there is one.
+        closed_argument_reads: BTreeMap<u64, u32>,
     }
 
     impl Extension {
@@ -3256,6 +3265,8 @@ mod callee_log {
                 && self.unread_results.is_empty()
                 && self.pe32_thunks.is_empty()
                 && self.msvc_x64_helpers.is_empty()
+                && self.second_results.is_empty()
+                && self.closed_argument_reads.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3278,7 +3289,9 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let helpers = !self.msvc_x64_helpers.is_empty();
+            let closed = !self.closed_argument_reads.is_empty();
+            let second = !self.second_results.is_empty() || closed;
+            let helpers = !self.msvc_x64_helpers.is_empty() || second;
             let thunks = !self.pe32_thunks.is_empty() || helpers;
             let later = !self.unread_results.is_empty() || thunks;
             if !self.objc_arc_registers.is_empty()
@@ -3347,6 +3360,18 @@ mod callee_log {
                 for (&address, &helper) in &self.msvc_x64_helpers {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
                     out.push(helper.code());
+                    previous = address;
+                }
+            }
+            if second {
+                push_names(out, &self.second_results, entry);
+            }
+            if closed {
+                push_varint(out, self.closed_argument_reads.len() as u64);
+                let mut previous = entry;
+                for (&address, &mask) in &self.closed_argument_reads {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_varint(out, u64::from(mask));
                     previous = address;
                 }
             }
@@ -3480,9 +3505,38 @@ mod callee_log {
                     MsvcX64Helper::of_code(code)
                         .context("callee answer has an unknown run-time routine")
                 })?;
+                // Empty only when second results follow: one encoding.
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty run-time routine section"
+                );
+                answers
+            };
+            let second_results = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    let json = input.string()?;
+                    serde_json::from_str::<SecondResult>(&json)
+                        .context("callee answer has an invalid second result")?;
+                    Ok(json)
+                })?;
+                // Empty only when closed argument reads follow: one encoding.
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty second result section"
+                );
+                answers
+            };
+            let closed_argument_reads = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    u32::try_from(input.varint()?).context("argument read mask is too large")
+                })?;
                 ensure!(
                     !answers.is_empty(),
-                    "callee answers have an empty run-time routine section"
+                    "callee answers have an empty closed argument read section"
                 );
                 answers
             };
@@ -3499,6 +3553,8 @@ mod callee_log {
                 unread_results,
                 pe32_thunks,
                 msvc_x64_helpers,
+                second_results,
+                closed_argument_reads,
             };
             ensure!(
                 !extension.is_empty(),
@@ -3909,6 +3965,10 @@ mod callee_log {
             self.argument_reads.get(&address).copied()
         }
 
+        fn closed_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+            self.extension.closed_argument_reads.get(&address).copied()
+        }
+
         fn resource_note(&self, query: u64) -> Option<String> {
             self.extension.resource_notes.get(&query).cloned()
         }
@@ -3925,6 +3985,11 @@ mod callee_log {
 
         fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
             let json = self.extension.unread_results.get(&address)?;
+            serde_json::from_str(json).ok().map(Arc::new)
+        }
+
+        fn second_result(&self, address: u64) -> Option<Arc<SecondResult>> {
+            let json = self.extension.second_results.get(&address)?;
             serde_json::from_str(json).ok().map(Arc::new)
         }
     }
@@ -4186,6 +4251,18 @@ mod callee_log {
             answer
         }
 
+        fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            let answer = self.inner.closed_argument_reads(address, convention);
+            if let Some(mask) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .closed_argument_reads
+                    .insert(address, mask);
+            }
+            answer
+        }
+
         fn resource_note(&self, query: u64) -> Option<String> {
             let answer = self.inner.resource_note(query);
             if let Some(note) = &answer {
@@ -4227,6 +4304,22 @@ mod callee_log {
                     .borrow_mut()
                     .extension
                     .unread_results
+                    .insert(address, json);
+            }
+            answer
+        }
+
+        /// The callers' second-register evidence, as this run's indexes
+        /// gave it.
+        fn second_result(&self, address: u64) -> Option<Arc<SecondResult>> {
+            let answer = self.inner.second_result(address);
+            if let Some(second) = &answer
+                && let Ok(json) = serde_json::to_string(&**second)
+            {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .second_results
                     .insert(address, json);
             }
             answer
@@ -6234,10 +6327,10 @@ mod tests {
             crate::analysis::InstructionRecord {
                 address: entry,
                 size: 4,
-                bytes: "a0423bd5".to_owned(),
+                bytes: crate::analysis::RecordBytes::from_hex("a0423bd5").unwrap(),
                 text: "mrs x0, dit".to_owned(),
-                flow: "next".to_owned(),
-                successors: vec![entry + 4],
+                flow: "next".into(),
+                successors: smallvec::smallvec![entry + 4],
                 thumb_it: None,
                 jump_table: None,
                 go_call: None,
@@ -6557,9 +6650,17 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_mba_add(profile::with_use_types(profile::with_return_types(
-                profile::with_names(profile::with_cast_types(profile::with_array_types(probe)))
-            ))),
+            profile::with_loads_read_once(profile::with_mba_carry_add(
+                profile::with_unoptimized_switches(profile::with_source_returns(
+                    profile::with_source_structure(profile::with_valid_c(
+                        profile::with_pair_results(profile::with_mba_add(profile::with_use_types(
+                            profile::with_return_types(profile::with_names(
+                                profile::with_cast_types(profile::with_array_types(probe))
+                            ))
+                        )))
+                    ))
+                ))
+            )),
             pipeline::run(&graph, &pipeline::Context::current()).profile
         );
         let mut wide = pipeline::run(&graph, &pipeline::Context::for_profile(probe));

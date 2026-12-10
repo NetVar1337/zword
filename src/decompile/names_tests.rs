@@ -90,10 +90,10 @@ fn record(address: u64, bytes: &str, flow: &str, successors: &[u64]) -> Instruct
     InstructionRecord {
         address,
         size: (bytes.len() / 2) as u32,
-        bytes: bytes.to_owned(),
+        bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
         text: String::new(),
-        flow: flow.to_owned(),
-        successors: successors.to_vec(),
+        flow: flow.to_owned().into(),
+        successors: successors.into(),
         thumb_it: None,
         jump_table: None,
         go_call: None,
@@ -136,7 +136,7 @@ fn graph(
     graph.blocks = vec![Block {
         start: entry,
         instructions,
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     }];
     graph
 }

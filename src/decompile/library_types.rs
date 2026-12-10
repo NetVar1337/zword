@@ -46,6 +46,7 @@
 //! (`Decompilation::library_types`) lists each printed type with its
 //! source, the callee or structure that gave it, and the role it played.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -512,6 +513,10 @@ enum CallSig {
     Known(&'static FnSig),
 }
 
+/// The prototype that types a call, how its arguments line up and where
+/// it came from (`Pass::signature`).
+type Signature = Option<(CallSig, Mapping, ProtoSource)>;
+
 /// How a call's recovered arguments line up with the parameters.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mapping {
@@ -642,6 +647,20 @@ pub struct VoidExits {
 /// ignore it. The typed emitter and the flat-listing fallback store the
 /// same value.
 pub(crate) fn callers_return(unread: &super::return_uses::UnreadResult) -> TypedName {
+    if let Some(slot) = unread.vector {
+        return TypedName {
+            name: "return".to_owned(),
+            kind: "return".to_owned(),
+            ty: "void".to_owned(),
+            c_type: "void".to_owned(),
+            source: "exception_vector".to_owned(),
+            via: vec![format!("0x{slot:x}")],
+            role: "a Cortex-M exception handler: only its vector table slot names it, no call \
+                   or jump in the image reaches it, and exception return restores R0 from the \
+                   stacked frame"
+                .to_owned(),
+        };
+    }
     let sites = unread.calls.len();
     TypedName {
         name: "return".to_owned(),
@@ -655,8 +674,9 @@ pub(crate) fn callers_return(unread: &super::return_uses::UnreadResult) -> Typed
             .map(|call| format!("0x{call:x}"))
             .collect(),
         role: format!(
-            "every call in the image ({sites} site{}) overwrites the result registers before reading them, and nothing in the image may take the function's address",
-            if sites == 1 { "" } else { "s" }
+            "every call in the image ({sites} site{}) overwrites the result registers before reading them{}, and nothing in the image may take the function's address",
+            if sites == 1 { "" } else { "s" },
+            unread.handed_on_clause()
         ),
     }
 }
@@ -742,7 +762,12 @@ struct Pass<'a> {
     family: Option<Family>,
     convention: Option<CallConvention>,
     sp: Option<VarId>,
-    users: super::by_value::ByValue<ValueId>,
+    /// The readers of each value, built on first use (`Pass::users`): a
+    /// function nothing types never reads them.
+    users: OnceCell<super::by_value::ByValue<ValueId>>,
+    /// The prototype of each call of `table`, by its index there, looked
+    /// up on first use (`Pass::signature`).
+    signatures: RefCell<Vec<Option<Signature>>>,
     live: Vec<ValueId>,
     /// Call values (or the tail call's block) with their recovered form and
     /// the computed target of an indirect call.
@@ -917,7 +942,8 @@ pub fn infer_all(
         family: Family::for_format(format),
         convention: calls::convention_for_image(format, architecture),
         sp,
-        users: Default::default(),
+        users: OnceCell::new(),
+        signatures: RefCell::new(vec![None; table.calls.len()]),
         live: Vec::new(),
         calls: Vec::new(),
         readable,
@@ -971,7 +997,8 @@ pub fn void_call_results(
         family: Family::for_format(format),
         convention: calls::convention_for_image(format, architecture),
         sp: None,
-        users: Default::default(),
+        users: OnceCell::new(),
+        signatures: RefCell::new(vec![None; table.calls.len()]),
         live: Vec::new(),
         calls: Vec::new(),
         readable: true,
@@ -1011,15 +1038,29 @@ impl<'a> Pass<'a> {
         self.function.value(id)
     }
 
+    /// The readers of each value the blocks hold, in block order.
+    fn users(&self) -> &super::by_value::ByValue<ValueId> {
+        self.users.get_or_init(|| {
+            let function = self.function;
+            let mut users = super::by_value::ByValue::default();
+            for block in &function.blocks {
+                for &id in block.phis.iter().chain(&block.body) {
+                    function
+                        .value(id)
+                        .op
+                        .for_each_operand(|operand| users.push(operand, id));
+                }
+            }
+            users.settle();
+            users
+        })
+    }
+
     fn index(&mut self, table: &'a CallTable) {
         let function = self.function;
         for (index, block) in function.blocks.iter().enumerate() {
             for &id in block.phis.iter().chain(&block.body) {
                 self.live.push(id);
-                function
-                    .value(id)
-                    .op
-                    .for_each_operand(|operand| self.users.push(operand, id));
                 if let Op::Call(site) = &function.value(id).op
                     && let Some(call) = table.of_value(id)
                 {
@@ -1040,7 +1081,6 @@ impl<'a> Pass<'a> {
                 self.calls.push((call, target));
             }
         }
-        self.users.settle();
     }
 
     /// The propagated-types layer: whether `id` is the entry value of a
@@ -1080,8 +1120,29 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// The prototype of a call and how its arguments line up.
-    fn signature(&self, call: &RecoveredCall) -> Option<(CallSig, Mapping, ProtoSource)> {
+    /// The prototype of a call and how its arguments line up: looked up
+    /// once for a call of the table.
+    fn signature(&self, call: &RecoveredCall) -> Signature {
+        let index = (call as *const RecoveredCall as usize)
+            .wrapping_sub(self.table.calls.as_ptr() as usize)
+            / std::mem::size_of::<RecoveredCall>().max(1);
+        if !self
+            .table
+            .calls
+            .get(index)
+            .is_some_and(|row| std::ptr::eq(row, call))
+        {
+            return self.look_up_signature(call);
+        }
+        if let Some(&Some(known)) = self.signatures.borrow().get(index) {
+            return known;
+        }
+        let found = self.look_up_signature(call);
+        self.signatures.borrow_mut()[index] = Some(found);
+        found
+    }
+
+    fn look_up_signature(&self, call: &RecoveredCall) -> Signature {
         // The use-types layer's documented declarations (`declared`): call
         // recovery took the arguments from the row and says so.
         if call.arity == Source::Prototype
@@ -1499,7 +1560,7 @@ impl<'a> Pass<'a> {
             return;
         }
         // A result narrower than its register: the reads of its low bits.
-        for &user in self.users.of(result) {
+        for &user in self.users().of(result) {
             if let Op::Extract { lo: 0, .. } = self.value(user).op
                 && self.value(user).bits == bits
             {
@@ -1682,7 +1743,7 @@ impl<'a> Pass<'a> {
                 } else if self.named && value.bits > bits {
                     // The named-types layer: a parameter narrower than its
                     // register is what the reads of its low bits take.
-                    for &user in self.users.of(id as ValueId) {
+                    for &user in self.users().of(id as ValueId) {
                         if let Op::Extract { lo: 0, .. } = self.value(user).op
                             && self.value(user).bits == bits
                         {
@@ -1711,8 +1772,6 @@ impl<'a> Pass<'a> {
     }
 
     fn run(mut self) -> Typing {
-        // Groups of values a phi joins.
-        let mut parent: Vec<u32> = (0..self.function.values.len() as u32).collect();
         fn find(parent: &mut [u32], mut x: u32) -> u32 {
             while parent[x as usize] != x {
                 parent[x as usize] = parent[parent[x as usize] as usize];
@@ -1720,27 +1779,9 @@ impl<'a> Pass<'a> {
             }
             x
         }
-        for &id in &self.live {
-            if id as usize >= parent.len() {
-                return Typing::default();
-            }
-            if let Op::Phi { inputs, .. } = &self.value(id).op {
-                for &(_, input) in inputs.iter() {
-                    if matches!(
-                        self.value(input).op,
-                        Op::Const(_) | Op::Unknown { .. } | Op::SlotAddr(_)
-                    ) {
-                        continue;
-                    }
-                    if self.propagated && self.undefined_entry(input) {
-                        continue;
-                    }
-                    let (a, b) = (find(&mut parent, id), find(&mut parent, input));
-                    if a != b {
-                        parent[a.max(b) as usize] = a.min(b);
-                    }
-                }
-            }
+        let values = self.function.values.len();
+        if self.live.iter().any(|&id| id as usize >= values) {
+            return Typing::default();
         }
         let mut seeds: BTreeMap<ValueId, Vec<Fact>> = BTreeMap::new();
         let mut slot_seeds: BTreeMap<Slot, Vec<Fact>> = BTreeMap::new();
@@ -1767,8 +1808,33 @@ impl<'a> Pass<'a> {
         // only the groups no prototype or declaration types, so a type
         // documented for a value is never contradicted by an inferred one.
         let weak = self.body_facts(&calls);
+        // Nothing to type: the groups are not needed.
+        if seeds.is_empty() && slot_seeds.is_empty() && entry.is_none() && weak.is_empty() {
+            return self.untyped(&calls);
+        }
+        // Groups of values a phi joins.
+        let mut parent: Vec<u32> = (0..values as u32).collect();
+        for &id in &self.live {
+            if let Op::Phi { inputs, .. } = &self.value(id).op {
+                for &(_, input) in inputs.iter() {
+                    if matches!(
+                        self.value(input).op,
+                        Op::Const(_) | Op::Unknown { .. } | Op::SlotAddr(_)
+                    ) {
+                        continue;
+                    }
+                    if self.propagated && self.undefined_entry(input) {
+                        continue;
+                    }
+                    let (a, b) = (find(&mut parent, id), find(&mut parent, input));
+                    if a != b {
+                        parent[a.max(b) as usize] = a.min(b);
+                    }
+                }
+            }
+        }
         if !weak.is_empty() {
-            let mut documented: HashSet<u32> = HashSet::new();
+            let mut documented: IdSet<u32> = IdSet::default();
             for &id in seeds.keys() {
                 if (id as usize) < parent.len() {
                     documented.insert(find(&mut parent, id));
@@ -1781,26 +1847,18 @@ impl<'a> Pass<'a> {
             }
         }
         if seeds.is_empty() && slot_seeds.is_empty() && entry.is_none() {
-            let mut typing = Typing {
-                sp_name: self
-                    .sp
-                    .map_or_else(|| "sp".to_owned(), |sp| self.function.var_name(sp)),
-                void_exits: self.void_exits(),
-                named: self.named,
-                use_types: self.use_types,
-                ..Typing::default()
-            };
-            if self.readable {
-                typing.readable = Some(self.readable_layer(&mut typing, &calls, &[]));
-            }
-            return typing;
+            return self.untyped(&calls);
         }
         // The live members of each group, once: the groups do not change.
-        let mut members_of: HashMap<u32, BTreeSet<ValueId>> = HashMap::new();
-        for &id in &self.live {
-            let root = find(&mut parent, id);
-            members_of.entry(root).or_default().insert(id);
-        }
+        // Sorted by group and then by value, so a group's members are one
+        // ascending run.
+        let mut members_of: Vec<(u32, ValueId)> = self
+            .live
+            .iter()
+            .map(|&id| (find(&mut parent, id), id))
+            .collect();
+        members_of.sort_unstable();
+        members_of.dedup();
         let mut derived: BTreeMap<ValueId, Vec<Fact>> = BTreeMap::new();
         let mut derived_slots: BTreeMap<Slot, Vec<Fact>> = BTreeMap::new();
         let mut rounds = 0;
@@ -1838,9 +1896,15 @@ impl<'a> Pass<'a> {
             group_roots = Vec::new();
             conflict_roots = Vec::new();
             for (root, (keyed, list)) in by_root {
-                let mut members = members_of.get(&root).cloned().unwrap_or_default();
-                members.extend(keyed);
-                let members: Vec<ValueId> = members.into_iter().collect();
+                let first = members_of.partition_point(|&(group, _)| group < root);
+                let last = members_of.partition_point(|&(group, _)| group <= root);
+                let mut members: Vec<ValueId> = members_of[first..last]
+                    .iter()
+                    .map(|&(_, id)| id)
+                    .chain(keyed)
+                    .collect();
+                members.sort_unstable();
+                members.dedup();
                 match merge_with(&list, self.declarations) {
                     Some(ty) => {
                         group_roots.push(root);
@@ -1964,6 +2028,23 @@ impl<'a> Pass<'a> {
         typing
     }
 
+    /// The result for a function no fact types.
+    fn untyped(&self, calls: &[(&RecoveredCall, Option<ValueId>)]) -> Typing {
+        let mut typing = Typing {
+            sp_name: self
+                .sp
+                .map_or_else(|| "sp".to_owned(), |sp| self.function.var_name(sp)),
+            void_exits: self.void_exits(),
+            named: self.named,
+            use_types: self.use_types,
+            ..Typing::default()
+        };
+        if self.readable {
+            typing.readable = Some(self.readable_layer(&mut typing, calls, &[]));
+        }
+        typing
+    }
+
     /// The readable-text layer's additions (`super::readable_text`), after
     /// `check`: joined parameters, the return type and stack buffers.
     fn readable_layer(
@@ -1991,7 +2072,7 @@ impl<'a> Pass<'a> {
             let mut bytes = Vec::new();
             let mut admitted = true;
             if group.ty.is_pointer() {
-                for &user in self.users.of(id) {
+                for &user in self.users().of(id) {
                     match self.pointer_use(id, user, layout, &group.ty, &pointers) {
                         Ok(Some(offset)) => fields.push((user, (id, offset))),
                         Ok(None) => self.byte_results(user, &mut bytes),
@@ -2343,6 +2424,9 @@ impl<'a> Pass<'a> {
             .filter_map(|(buffer, overlap)| (!overlap).then_some(buffer))
             .take(MAX_BUFFERS)
             .collect();
+        if kept.is_empty() {
+            return kept;
+        }
         // The frame addresses inside each, and the accesses at the edges.
         let mut valid = vec![true; kept.len()];
         for &id in &self.live {
@@ -2380,7 +2464,7 @@ impl<'a> Pass<'a> {
             }
             let start = kept[index].offset;
             kept[index].values.push((id, offset - start));
-            for &user in self.users.of(id) {
+            for &user in self.users().of(id) {
                 let read_as_address = match &self.value(user).op {
                     Op::Load { addr, .. } => *addr == id,
                     Op::Store { addr, v, .. } => *addr == id && *v != id,
@@ -2543,7 +2627,7 @@ impl<'a> Pass<'a> {
                     let mut fields = Vec::new();
                     let mut bytes = Vec::new();
                     'members: for &member in &group.members {
-                        for &user in self.users.of(member) {
+                        for &user in self.users().of(member) {
                             match self.pointer_use(member, user, layout, &group.ty, &pointers) {
                                 Ok(Some(offset)) => fields.push((user, (member, offset))),
                                 Ok(None) => {
@@ -2582,7 +2666,7 @@ impl<'a> Pass<'a> {
     /// to its low 32 bits (`(int32_t)v < 0`).
     fn read_as_signed(&self, members: &[ValueId]) -> bool {
         let signed = |id: ValueId| {
-            self.users.of(id).iter().any(|&user| {
+            self.users().of(id).iter().any(|&user| {
                 matches!(
                     self.value(user).op,
                     Op::Cmp {
@@ -2594,7 +2678,7 @@ impl<'a> Pass<'a> {
         };
         members.iter().any(|&member| {
             signed(member)
-                || self.users.of(member).iter().any(|&user| {
+                || self.users().of(member).iter().any(|&user| {
                     matches!(self.value(user).op, Op::Extract { lo: 0, .. }) && signed(user)
                 })
         })
@@ -2619,7 +2703,7 @@ impl<'a> Pass<'a> {
             if self.value(member).bits != bits {
                 return false;
             }
-            for &user in self.users.of(member) {
+            for &user in self.users().of(member) {
                 let value = self.value(user);
                 let exact = match &value.op {
                     Op::Phi { .. } => members.contains(&user),
@@ -2709,7 +2793,7 @@ impl<'a> Pass<'a> {
                 }
                 // A load or store of a field exactly at the offset prints as
                 // the field access it is.
-                let readers = self.users.of(user);
+                let readers = self.users().of(user);
                 if let Some(layout) = layout
                     && !readers.is_empty()
                     && readers.iter().all(|&reader| match self.value(reader).op {
@@ -2778,7 +2862,7 @@ impl Pass<'_> {
         if depth > 4 {
             return false;
         }
-        self.users
+        self.users()
             .of(pointer)
             .iter()
             .all(|&user| match &self.value(user).op {
@@ -2815,7 +2899,7 @@ impl Pass<'_> {
                 continue;
             }
             out.push(at);
-            for &next in self.users.of(at) {
+            for &next in self.users().of(at) {
                 stack.push((next, depth + 1));
             }
         }
@@ -2857,7 +2941,7 @@ pub struct Rendered<'t> {
     /// The group whose type each variable is printed with.
     vars: Vec<Option<usize>>,
     /// Groups the printed text cannot type after all.
-    blocked: HashSet<usize>,
+    blocked: IdSet<usize>,
     params: IdMap<VarId, usize>,
     /// The parameters of an entry signature that the text can type and
     /// name: their type, documented name and pointee size in bytes.
@@ -3000,7 +3084,7 @@ impl Typing {
         tree: &Tree,
         folded: &dyn Fn(ValueId) -> bool,
     ) -> Rendered<'t> {
-        let mut blocked = HashSet::new();
+        let mut blocked = IdSet::default();
         for (&address, &(base, _)) in &self.field_addresses {
             if tree.var(address).is_some()
                 && let Some(&group) = self.group_of.get(&base)

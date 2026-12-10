@@ -56,8 +56,8 @@ fn graph(blocks: &[(&[&[u8]], &[usize])]) -> FunctionGraph {
             let mut record = template.clone();
             record.address = address;
             record.size = bytes.len() as u32;
-            record.bytes = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            record.flow = "next".to_owned();
+            record.bytes = crate::analysis::RecordBytes::new(&bytes);
+            record.flow = "next".into();
             record.text = String::new();
             record.successors.clear();
             address += bytes.len() as u64;

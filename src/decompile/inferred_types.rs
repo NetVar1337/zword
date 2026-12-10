@@ -491,12 +491,14 @@ pub fn infer(
     }
     inferred.vars = vars;
     if pointers {
+        let arm32 = frame.as_ref().is_some_and(|frame| frame.arm32_stack);
         let sp = (0..function.vars.len())
             .filter_map(|index| VarId::try_from(index).ok())
             .find(|&var| {
                 ["rsp", "sp", "esp"]
                     .iter()
                     .any(|name| function.var_is(var, name))
+                    || (arm32 && function.var_is(var, "arm_r13"))
             });
         pass.named_memory(
             calls,

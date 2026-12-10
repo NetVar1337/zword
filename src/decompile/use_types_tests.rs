@@ -76,9 +76,9 @@ fn block(target: Option<u64>, rest: &[&[u8]]) -> FunctionGraph {
         let mut record = template.clone();
         record.address = address;
         record.size = bytes.len() as u32;
-        record.bytes = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        record.bytes = crate::analysis::RecordBytes::new(&bytes);
         let calls = index == 0 && target.is_some();
-        record.flow = if calls { "call" } else { "next" }.to_owned();
+        record.flow = if calls { "call" } else { "next" }.into();
         record.text = String::new();
         record.successors.clear();
         address += bytes.len() as u64;
@@ -88,7 +88,7 @@ fn block(target: Option<u64>, rest: &[&[u8]]) -> FunctionGraph {
     graph.blocks = vec![Block {
         start: ENTRY,
         instructions: records,
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     }];
     graph.limits.max_instructions = 4096;
     graph.limits.max_blocks = 256;
@@ -132,7 +132,43 @@ fn the_layer_is_bit_37_over_return_types() {
     let before = profile::before_use_types();
     let now = profile::with_use_types(before);
     assert_eq!(now, profile::before_mba_add());
-    assert_eq!(profile::current(), profile::with_mba_add(now));
+    assert_eq!(profile::before_pair_results(), profile::with_mba_add(now));
+    assert_eq!(
+        profile::before_valid_c(),
+        profile::with_pair_results(profile::with_mba_add(now))
+    );
+    assert_eq!(
+        profile::before_source_structure(),
+        profile::with_valid_c(profile::with_pair_results(profile::with_mba_add(now)))
+    );
+    assert_eq!(
+        profile::before_source_returns(),
+        profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(
+            profile::with_mba_add(now)
+        )))
+    );
+    assert_eq!(
+        profile::before_unoptimized_switches(),
+        profile::with_source_returns(profile::with_source_structure(profile::with_valid_c(
+            profile::with_pair_results(profile::with_mba_add(now))
+        )))
+    );
+    assert_eq!(
+        profile::before_mba_carry_add(),
+        profile::with_unoptimized_switches(profile::with_source_returns(
+            profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(
+                profile::with_mba_add(now)
+            )))
+        ))
+    );
+    assert_eq!(
+        profile::before_loads_read_once(),
+        profile::with_mba_carry_add(profile::before_mba_carry_add())
+    );
+    assert_eq!(
+        profile::current(),
+        profile::with_loads_read_once(profile::before_loads_read_once())
+    );
     assert_eq!(now.id, before.id | (1 << 37));
     assert!(now.has_use_types() && !before.has_use_types());
     assert!(now.has_return_types() && now.has_cast_types());

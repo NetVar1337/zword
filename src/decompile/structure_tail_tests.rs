@@ -285,8 +285,12 @@ fn a_resolver_thunk_that_reloads_its_spilled_arguments_tail_calls_the_result() {
     );
     let text = text(&output);
     // The entry values pass on untouched: the callee takes what the
-    // caller passed, as `(?)` says.
-    assert!(text.contains("(*v1)(?)); /* tail call */"), "{text}");
+    // caller passed, which the text does not know (valid-C layer: a
+    // comment, and the target called through a function pointer).
+    assert!(
+        text.contains("((uint64_t (*)())v1)(/* unknown arguments */)); /* tail call */"),
+        "{text}"
+    );
     assert!(!text.contains("__jump_indirect"), "{text}");
     // The spills nothing printed reads are saves the header names.
     assert!(!text.contains("rsp + 8"), "{text}");

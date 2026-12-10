@@ -45,6 +45,20 @@ It ships as two binaries with no runtime to install: `zword` for the terminal an
 
 ## Benchmarks
 
+### Accuracy: #1 on DecBench
+
+<p align="center">
+  <img src="docs/assets/zword-decbench.png" alt="DecBench Union scores, decompilers without an LLM: sample set Zword 39.6%, Kuna 35.2%, angr 32.0%, IDA Pro 30.8%, Binary Ninja 28.0%, Ghidra 26.4%; unoptimized code Zword 58.0%, Kuna 51.4%, IDA Pro 49.1%, angr 47.5%, Binary Ninja 37.9%, Ghidra 37.5%; optimized code Zword 39.6%, Kuna 37.3%, IDA Pro 37.0%, angr 36.9%, Ghidra 31.5%, Binary Ninja 30.7%" width="900">
+</p>
+
+[DecBench](https://decbench.com) is an open decompiler benchmark from Noelo Lab, the team behind Kuna. It decompiles functions whose source is known and checks each result three ways: the control flow, the types against the debug info, and whether the C recompiles to the same code. A function scores if it is perfect on at least one of the three.
+
+Zword 0.2.1 has the highest score of every decompiler that doesn't use an LLM, on all three sets: the 250-function sample, 34,260 functions of unoptimized code and 35,173 of optimized code. That puts it ahead of IDA Pro, Binary Ninja, Ghidra, angr and Kuna. On unoptimized code it gets **58.0%** of functions exactly right, against IDA Pro's 49.1% and Ghidra's 37.5%.
+
+These numbers come from DecBench's own scorer, run by us on its published outputs for the other tools; this is not yet an official leaderboard entry. The full table, including the type-recovery column where others still lead, is in [benchmarks/results/decbench-0.2.1](benchmarks/results/decbench-0.2.1/README.md).
+
+### Speed: decompiling every function
+
 <p align="center">
   <img src="docs/assets/zword-vs-ghidra.png" alt="Zword vs Borer 0.3 vs Ghidra 12.2, decompiling every function in eight binaries: Zword is 39 times faster than Ghidra and 5.4 times faster than Borer, with 41 times less memory than Ghidra and 4.9 times less than Borer" width="900">
 </p>
@@ -101,7 +115,7 @@ These numbers come from the release-candidate build, measured on Linux with 32 C
 **Download a prebuilt package.** There is one archive each for Linux, Windows and macOS, on x86-64 and ARM64, with `zword`, `zword-mcp` and the guides inside. [Pick your archive and verify it](docs/install.md#prebuilt-binaries), extract it, and put the folder on your `PATH`.
 
 ```sh
-zword-mcp setup          # adds Zword to Claude Code, Claude Desktop and Cursor
+zword-mcp setup          # adds Zword to Claude Code, Claude Desktop, Cursor and Pi
 ```
 
 **Or build from source.** This needs Rust 1.98 or newer. On Windows, use the Visual Studio C++ Build Tools or MinGW-w64. Every platform is covered in [docs/install.md](docs/install.md).
@@ -117,7 +131,7 @@ Not sure what a file is? [Start with an unfamiliar file](docs/quickstart.md#star
 
 ## Use it from your agent
 
-`zword-mcp setup` finds the MCP clients installed on your machine. It creates a store (`~/zword/store`) and a samples folder (`~/zword/samples`), then registers Zword with each client. It never overwrites an existing entry without `--force`, it backs up any file it changes, and it never touches the network. `--print` previews the changes without writing anything.
+`zword-mcp setup` finds the MCP clients installed on your machine (Claude Code, Claude Desktop, Cursor and Pi). It creates a store (`~/zword/store`) and a samples folder (`~/zword/samples`), then registers Zword with each client. It never overwrites an existing entry without `--force`, it backs up any file it changes, and it never touches the network. `--print` previews the changes without writing anything.
 
 To register Zword with Claude Code by hand:
 
@@ -182,7 +196,7 @@ zword sweep-export ./app --output app.tsv     # decompile everything
 | Area | Supported |
 | --- | --- |
 | **Executables and libraries** | ELF and `.so`; PE/PE32+ `.exe`, `.dll`, `.sys`, `.efi` and friends; Mach-O thin, universal and fileset |
-| **Instruction sets** | x86-64, i386, AArch64 (including arm64e), ARM32 and Thumb, RISC-V, PowerPC, MIPS32/64, R5900, Cell PPU and SPU |
+| **Instruction sets** | x86-64, i386, AArch64 (including arm64e), ARM32 and Thumb, RISC-V, PowerPC, MIPS32/64, R5900, Cell PPU and SPU, SPARC, AVR, Xtensa |
 | **Apple** | IPSW, kernelcaches, dyld shared caches with subcaches, chained fixups, Objective-C and Swift metadata, IMG4/IM4P, iBoot, SEP, RTKit, DeviceTree, APFS, OTA and cryptex archives |
 | **Managed and bytecode** | .NET CIL, Android DEX, Java class, JAR and JMOD, WebAssembly |
 | **Containers** | ZIP, IPA, APK, UDIF disk images, HFS+, APFS, static archives (`.a`, `.lib`) and objects |

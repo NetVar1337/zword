@@ -160,13 +160,11 @@ pub fn run(function: &mut Function) -> bool {
                 }
                 // Everything else reads its operands whole.
                 op => {
-                    let mut operands = Vec::new();
-                    op.for_each_operand(|operand| operands.push(operand));
-                    for operand in operands {
+                    op.for_each_operand(|operand| {
                         if (operand as usize) < count {
                             changed |= add(&mut demand, operand, u128::MAX);
                         }
-                    }
+                    });
                 }
             }
         }

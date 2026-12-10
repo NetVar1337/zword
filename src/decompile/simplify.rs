@@ -97,6 +97,8 @@ pub struct Options {
     pub aarch64_signed_add: bool,
     /// Recover addition hidden by mixed Boolean-arithmetic.
     pub mba_add: bool,
+    /// Recover addition from XOR and a shifted carry.
+    pub mba_carry_add: bool,
 }
 
 impl Default for Options {
@@ -107,6 +109,7 @@ impl Default for Options {
             conditions: true,
             aarch64_signed_add: false,
             mba_add: false,
+            mba_carry_add: false,
         }
     }
 }
@@ -262,17 +265,20 @@ fn kind_index(kind: Kind) -> usize {
 type RuleBuckets = [Vec<&'static Rule>; rules::KIND_COUNT];
 
 fn rule_buckets(options: &Options) -> &'static RuleBuckets {
-    static BUCKETS: [OnceLock<RuleBuckets>; 6] = [const { OnceLock::new() }; 6];
+    static BUCKETS: [OnceLock<RuleBuckets>; 12] = [const { OnceLock::new() }; 12];
     let conditions = options.conditions;
     let signed_add = conditions && options.aarch64_signed_add;
-    let index =
-        usize::from(conditions) + usize::from(signed_add) + 3 * usize::from(options.mba_add);
+    let index = usize::from(conditions)
+        + usize::from(signed_add)
+        + 3 * usize::from(options.mba_add)
+        + 6 * usize::from(options.mba_carry_add);
     BUCKETS[index].get_or_init(|| {
         let mut buckets = std::array::from_fn(|_| Vec::new());
         for rule in RULES {
             if (!rule.condition || conditions)
                 && (rule.id != rules::COND_AARCH64_SIGNED_ADD || signed_add)
                 && (rule.id != rules::MBA_ADD || options.mba_add)
+                && (rule.id != rules::MBA_CARRY_ADD || options.mba_carry_add)
             {
                 buckets[kind_index(rule.kind)].push(rule);
                 if rule.kind == Kind::Bin {
@@ -495,7 +501,8 @@ impl<'a> Cx<'a> {
         }
     }
 
-    pub fn phi_inputs(&mut self, id: ValueId) -> Option<Vec<ValueId>> {
+    /// The phi's inputs, forwarded; a phi rarely has more than four.
+    pub fn phi_inputs(&mut self, id: ValueId) -> Option<smallvec::SmallVec<[ValueId; 4]>> {
         let id = self.find(id);
         let Op::Phi { inputs, .. } = &self.function.values[id as usize].op else {
             return None;
@@ -1114,7 +1121,7 @@ impl<'a> Cx<'a> {
             if index[root as usize] != NONE {
                 continue;
             }
-            let mut frames: Vec<(ValueId, Vec<ValueId>, usize)> = Vec::new();
+            let mut frames: Vec<(ValueId, smallvec::SmallVec<[ValueId; 4]>, usize)> = Vec::new();
             let Some(inputs) = self.phi_inputs(root) else {
                 continue;
             };

@@ -672,11 +672,13 @@ fn a_region_copy_that_returns_to_its_own_blocks_stops() {
         (0x40, 'R', &[]),
     ]);
     let cycles = || crate::decompile::emit::COPY_CYCLES.with(std::cell::Cell::get);
+    // Under the profile below the source-structure layer, whose readable
+    // structure is the one layout that copies regions.
     let before = cycles();
     let output = crate::decompile::emit::tests::run_profile(
         &ir,
         Some(side("macho", "aarch64")),
-        crate::decompile::profile::current(),
+        crate::decompile::profile::before_source_structure(),
     );
     // The copy stopped where it came back to its own blocks ...
     assert_eq!(cycles(), before + 1);
@@ -690,4 +692,20 @@ fn a_region_copy_that_returns_to_its_own_blocks_stops() {
         6
     );
     check_citations("a_region_copy_that_returns_to_its_own_blocks", &output);
+    // Today's profile lays the function out under the source-structure
+    // layer first, which copies the same region: the copy stops there too,
+    // and then once more in the layout without that layer.
+    let before = cycles();
+    let output = crate::decompile::emit::tests::run_profile(
+        &ir,
+        Some(side("macho", "aarch64")),
+        crate::decompile::profile::current(),
+    );
+    assert_eq!(cycles(), before + 2);
+    assert!(output.fallback.is_none(), "{:?}", output.fallback);
+    assert!(output.emitted.is_some());
+    assert_eq!(
+        check_traces("a_region_copy_that_returns_to_its_own_blocks", &ir, &output),
+        6
+    );
 }

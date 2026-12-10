@@ -852,7 +852,7 @@ fn a_tail_jump_keeps_the_note_of_a_table_row_outside_the_blocks() {
                 ..table.clone()
             },
         )];
-        assert_eq!(prepare(&mut function, Some(&side)), 1);
+        assert_eq!(prepare(&mut function, Some(&side), 0), 1);
         function.has_issue(IssueKind::MissingSuccessor)
     };
     assert!(build(table.entries.clone()));
@@ -875,7 +875,7 @@ fn a_jump_left_as_it_is_adds_nothing_to_the_function() {
         .expect("build")
         .function;
     let (vars, values) = (function.vars.len(), function.values.len());
-    assert_eq!(prepare(&mut function, Some(&side("pe", "x86_64"))), 0);
+    assert_eq!(prepare(&mut function, Some(&side("pe", "x86_64")), 0), 0);
     assert_eq!((function.vars.len(), function.values.len()), (vars, values));
 }
 
@@ -2496,6 +2496,112 @@ fn explicit_call_arguments_distinguish_unknown_inferred_and_declared() {
     }
 }
 
+/// The valid-C layer: a call's count comes from the callee's closed body,
+/// up or down from the caller's writes, or from earlier calls clobbering
+/// every argument register; where nothing gives it, the list is a comment.
+#[test]
+fn valid_c_calls_print_their_count_or_say_it_is_unknown() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+
+    struct Closed(Option<u32>);
+    impl CalleeSource for Closed {
+        fn closed_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+            self.0.filter(|_| address == 0x9000)
+        }
+    }
+
+    let print = |ir: FunctionIr, source: &dyn CalleeSource, valid_c: bool| {
+        let explicit = profile::with_explicit_call_arguments(profile::native());
+        text(&pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            if valid_c {
+                profile::with_valid_c(explicit)
+            } else {
+                explicit
+            },
+            &BuildOptions {
+                call_results: true,
+                ..BuildOptions::default()
+            },
+            source,
+        ))
+    };
+    // The caller's writes give the count where they show one: a callee
+    // that reads fewer, or nothing, does not take away what the caller set.
+    let three = program(vec![
+        set("rdi", 5),
+        set("rsi", 6),
+        set("rdx", 7),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    for reads in [Some(0b11), Some(0), None] {
+        let kept = print(three.clone(), &Closed(reads), true);
+        assert!(
+            kept.contains("sub_9000(5, 6, 7) /* arguments inferred */"),
+            "{kept}"
+        );
+    }
+    // Where the caller set nothing, a closed callee that reads RDI and RSI
+    // takes the caller's entry values in them.
+    let entry = program(vec![call(CallConvention::SysvAmd64, None), ret()]);
+    let forwarded = print(entry, &Closed(Some(0b11)), true);
+    assert!(
+        forwarded.contains("sub_9000(rdi, rsi) /* arguments inferred */"),
+        "{forwarded}"
+    );
+    // A callee whose closed body reads nothing takes nothing.
+    let none = program(vec![call(CallConvention::SysvAmd64, None), ret()]);
+    let empty = print(none.clone(), &Closed(Some(0)), true);
+    assert!(empty.contains("sub_9000();"), "{empty}");
+    // Without an answer the count is unknown, and the text says so in a
+    // comment; earlier profiles print `?`.
+    let unknown = print(none.clone(), &Closed(None), true);
+    assert!(
+        unknown.contains("sub_9000(/* unknown arguments */)"),
+        "{unknown}"
+    );
+    assert!(!unknown.contains('?'), "{unknown}");
+    let old = print(none, &Closed(None), false);
+    assert!(old.contains("sub_9000(?)"), "{old}");
+    // Every argument register clobbered by an earlier call: none is passed.
+    let after_call = program(vec![
+        call(CallConvention::SysvAmd64, None),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let clobbered = print(after_call, &Closed(None), true);
+    // The first call finds the entry values, which may be arguments; the
+    // second finds what the first clobbered.
+    assert!(
+        clobbered.contains("sub_9000(/* unknown arguments */);"),
+        "{clobbered}"
+    );
+    assert!(clobbered.contains("return sub_9000();"), "{clobbered}");
+}
+
+#[test]
+fn format_strings_count_the_arguments_their_conversions_take() {
+    use super::{FormatFamily, format_conversions, format_family};
+    assert_eq!(format_family("fprintf"), Some(FormatFamily::Printf));
+    assert_eq!(format_family("__fprintf_chk"), Some(FormatFamily::Printf));
+    assert_eq!(format_family("__isoc99_sscanf"), Some(FormatFamily::Scanf));
+    assert_eq!(format_family("syslog"), Some(FormatFamily::Printf));
+    assert_eq!(format_family("printf_like_helper"), None);
+    let printf = |text| format_conversions(text, FormatFamily::Printf);
+    let scanf = |text| format_conversions(text, FormatFamily::Scanf);
+    assert_eq!(printf("no conversion %%\n"), Some((0, 0)));
+    assert_eq!(printf("%d %s %-08lx %p"), Some((4, 0)));
+    assert_eq!(printf("%*d %.*s"), Some((4, 0)));
+    assert_eq!(printf("%5.2f and %Lg, %d"), Some((1, 2)));
+    assert_eq!(printf("%m: %s"), Some((1, 0)));
+    assert_eq!(printf("%1$d"), None);
+    assert_eq!(printf("%y"), None);
+    assert_eq!(scanf("%d %*s %[^,] %lf"), Some((3, 0)));
+    assert_eq!(scanf("%[]x]%n"), Some((2, 0)));
+}
+
 #[test]
 fn explicit_call_arguments_show_only_the_objc_stub_receiver() {
     use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
@@ -2602,5 +2708,25 @@ fn explicit_call_arguments_show_only_the_objc_stub_receiver() {
     assert!(
         listing.contains("/* inferred receiver */, ... /* argument count unknown */"),
         "{listing}"
+    );
+}
+
+/// An ARM32 graph of a verified mode has AAPCS32 from IR schema 61, so its
+/// tail calls are converted under it too; earlier schemas, and a graph
+/// without a mode, name no convention.
+#[test]
+fn arm32_tail_calls_take_aapcs32_from_schema_61_only() {
+    use crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION as SCHEMA;
+    let mut arm = side("elf", "arm");
+    assert_eq!(image_convention(SCHEMA, &arm), None);
+    arm.arm_mode = Some(crate::arm32::ArmMode::Thumb);
+    assert_eq!(
+        image_convention(SCHEMA, &arm),
+        Some(CallConvention::Aapcs32)
+    );
+    assert_eq!(image_convention(SCHEMA - 1, &arm), None);
+    assert_eq!(
+        image_convention(SCHEMA, &side("elf", "x86_64")),
+        Some(CallConvention::SysvAmd64)
     );
 }

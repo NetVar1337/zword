@@ -49,8 +49,8 @@ use yaxpeax_arch::{Decoder as _, U8Reader};
 use yaxpeax_arm::armv8::a64::{InstDecoder, Opcode, Operand};
 
 use crate::analysis::{
-    AnalysisStatus, Block, BoundaryConfidence, ExceptionCleanup, ExceptionCleanupEvidence,
-    FunctionGraph, InstructionRecord, InstructionSet, Limits,
+    AnalysisStatus, Block, BoundaryConfidence, ExceptionCleanup, ExceptionCleanupEvidence, Flow,
+    FunctionGraph, InstructionRecord, InstructionSet, Limits, RecordBytes, Successors,
 };
 use crate::arm32::ArmMode;
 
@@ -443,34 +443,6 @@ fn undelta(code: u64, expected: u64) -> u64 {
     expected.wrapping_add(unzigzag(code) as u64)
 }
 
-/// Lowercase hexadecimal as the analyzer spells instruction bytes, decoded.
-fn canonical_hex<'a>(text: &str, bytes: &'a mut Vec<u8>) -> Option<&'a [u8]> {
-    let digits = text.as_bytes();
-    if digits.len() % 2 != 0 {
-        return None;
-    }
-    let value = |digit: u8| match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        _ => None,
-    };
-    bytes.clear();
-    for pair in digits.chunks_exact(2) {
-        bytes.push(value(pair[0])? << 4 | value(pair[1])?);
-    }
-    Some(bytes)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        text.push(DIGITS[usize::from(byte >> 4)] as char);
-        text.push(DIGITS[usize::from(byte & 15)] as char);
-    }
-    text
-}
-
 struct Writer<'a> {
     out: &'a mut Encoded,
 }
@@ -589,7 +561,6 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
         );
         out.json(&cleanup.evidence)?;
     }
-    let mut instruction_bytes = Vec::with_capacity(MAX_INSTRUCTION_BYTES);
     let mut expected_block = graph.entry;
     for block in graph.all_blocks() {
         if let Some(index) = &mut index {
@@ -607,7 +578,9 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
         out.varint(block.instructions.len() as u64);
         let mut expected = block.start;
         for record in &block.instructions {
-            let bytes = canonical_hex(&record.bytes, &mut instruction_bytes);
+            // Record bytes are always the lowercase hexadecimal the
+            // analyzer spells, so they are never stored as text.
+            let bytes = Some(record.bytes.as_slice());
             let size = record.size as usize;
             // The model decodes exactly the bytes the record holds.
             let prediction = match (&mut model, bytes) {
@@ -665,7 +638,7 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
                 flags |= FLOW_LITERAL;
             }
             if !prediction.as_ref().is_some_and(|(prediction, _)| {
-                prediction.successors.as_slice() == record.successors
+                prediction.successors.as_slice() == record.successors.as_slice()
             }) {
                 flags |= SUCCESSORS_LITERAL;
             }
@@ -685,7 +658,7 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
                 }
                 None => {
                     out.varint(u64::from(record.size));
-                    out.extra(record.bytes.as_bytes());
+                    out.extra(record.bytes.to_hex().as_bytes());
                 }
             }
             if flags & TEXT_LITERAL != 0 {
@@ -971,13 +944,15 @@ impl<'a> Decoding<'a> {
         Ok(values)
     }
 
-    fn successors(&mut self, address: u64, next: u64) -> Result<Vec<u64>> {
+    fn successors(&mut self, address: u64, next: u64) -> Result<Successors> {
         Ok(match self.structure.byte()? {
-            SUCCESSORS_NONE => Vec::new(),
-            SUCCESSORS_NEXT => vec![next],
-            SUCCESSORS_TARGET => vec![undelta(self.structure.varint()?, address)],
-            SUCCESSORS_TARGET_NEXT => vec![undelta(self.structure.varint()?, address), next],
-            SUCCESSORS_LISTED => self.addresses(address)?,
+            SUCCESSORS_NONE => Successors::new(),
+            SUCCESSORS_NEXT => smallvec::smallvec![next],
+            SUCCESSORS_TARGET => smallvec::smallvec![undelta(self.structure.varint()?, address)],
+            SUCCESSORS_TARGET_NEXT => {
+                smallvec::smallvec![undelta(self.structure.varint()?, address), next]
+            }
+            SUCCESSORS_LISTED => self.addresses(address)?.into(),
             _ => bail!("graph encoding has an unknown successor pattern"),
         })
     }
@@ -1280,8 +1255,9 @@ fn decode_block_from(
             (prediction.len as u32, Some(raw), Some(prediction))
         };
         let bytes = match raw {
-            Some(raw) => hex(raw),
-            None => input.extra_string()?,
+            Some(raw) => RecordBytes::new(raw),
+            None => RecordBytes::from_hex(&input.extra_string()?)
+                .context("graph encoding has instruction bytes that are not hexadecimal")?,
         };
         let predicted = |field: &str| {
             prediction
@@ -1301,19 +1277,20 @@ fn decode_block_from(
         let next = address.wrapping_add(u64::from(size));
         let flow = if flags & FLOW_LITERAL != 0 {
             match input.structure.byte()? {
-                0 => input.extra_string()?,
-                code => FLOWS
-                    .get(usize::from(code) - 1)
-                    .context("graph encoding has an unknown flow code")?
-                    .to_string(),
+                0 => Flow::from(input.extra_string()?),
+                code => Flow::from_static(
+                    FLOWS
+                        .get(usize::from(code) - 1)
+                        .context("graph encoding has an unknown flow code")?,
+                ),
             }
         } else {
-            predicted("flow")?.flow.to_owned()
+            Flow::from_static(predicted("flow")?.flow)
         };
         let successors = if flags & SUCCESSORS_LITERAL != 0 {
             input.successors(address, next)?
         } else {
-            predicted("successor list")?.successors.as_slice().to_vec()
+            Successors::from_slice(predicted("successor list")?.successors.as_slice())
         };
         let (mut thumb_it, mut jump_table, mut go_call, mut pe_import) = (None, None, None, None);
         let mut xbe_kernel_import = None;
@@ -1364,7 +1341,7 @@ fn decode_block_from(
             .last()
             .map(|record| record.successors.clone())
             .context("an empty graph block has no last instruction")?,
-        BLOCK_SUCCESSORS_LISTED => input.addresses(start)?,
+        BLOCK_SUCCESSORS_LISTED => input.addresses(start)?.into(),
         _ => bail!("graph encoding has an unknown block successor pattern"),
     };
     Ok((
@@ -1392,10 +1369,10 @@ mod tests {
         InstructionRecord {
             address,
             size: (bytes.len() / 2) as u32,
-            bytes: bytes.to_owned(),
+            bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
             text: text.to_owned(),
-            flow: flow.to_owned(),
-            successors,
+            flow: flow.to_owned().into(),
+            successors: successors.into(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -1462,7 +1439,7 @@ mod tests {
         let block = Block {
             start: entry,
             instructions,
-            successors: vec![],
+            successors: smallvec::smallvec![],
         };
         let encoded = round_trip(&graph("elf", "x86_64", entry, vec![block]));
         assert!(
@@ -1586,7 +1563,7 @@ mod tests {
                 "custom_flow",
                 vec![0x1fff, 0x2013, 7],
             ),
-            record(0x2013, "ZZ", "not hex", "invalid", vec![]),
+            record(0x2013, "0f", "truncated", "invalid", vec![]),
             record(0x2014, "c3", "ret", "return", vec![0x3000]),
         ];
         odd[1].size = 9;
@@ -1595,17 +1572,17 @@ mod tests {
             Block {
                 start: 0x2000,
                 instructions: odd,
-                successors: vec![0x5000, 0x10],
+                successors: smallvec::smallvec![0x5000, 0x10],
             },
             Block {
                 start: 0x1000,
                 instructions: Vec::new(),
-                successors: vec![],
+                successors: smallvec::smallvec![],
             },
             Block {
                 start: u64::MAX - 1,
                 instructions: vec![record(u64::MAX - 1, "c3", "ret", "return", vec![])],
-                successors: vec![],
+                successors: smallvec::smallvec![],
             },
         ];
         for (format, architecture) in [("elf", "x86_64"), ("pe", "i386"), ("elf", "mips")] {
@@ -1631,7 +1608,7 @@ mod tests {
                 "return",
                 vec![],
             )],
-            successors: vec![],
+            successors: smallvec::smallvec![],
         }];
         let encoded = round_trip(&graph("elf", "aarch64", 0x4000, a64));
         assert_eq!(encoded.text, b"return somehow");
@@ -1651,7 +1628,7 @@ mod tests {
                 record(0x1000, "55", "push rbp", "next", vec![0x1001]),
                 record(0x1001, "c3", "ret", "return", vec![]),
             ],
-            successors: vec![],
+            successors: smallvec::smallvec![],
         };
         let graph = graph("elf", "x86_64", 0x1000, vec![block]);
         let encoded = encode(&graph).unwrap();
@@ -1695,7 +1672,7 @@ mod tests {
                 record(0x1000, "55", "push rbp", "next", vec![0x1001]),
                 record(0x1001, "c3", "ret", "return", vec![]),
             ],
-            successors: vec![],
+            successors: smallvec::smallvec![],
         };
         let mut graph = graph("elf", "x86_64", 0x1000, vec![block]);
         graph.warnings = vec!["w".to_owned()];
@@ -1767,7 +1744,7 @@ mod tests {
             vec![Block {
                 start: entry,
                 instructions: vec![call],
-                successors: vec![entry + 6],
+                successors: smallvec::smallvec![entry + 6],
             }],
         );
         let (encoded, index) = encode_indexed(&graph).unwrap();
@@ -1789,7 +1766,7 @@ mod tests {
             block.instructions[0].xbe_kernel_import,
             graph.blocks[0].instructions[0].xbe_kernel_import
         );
-        assert_eq!(block.instructions[0].successors, [entry + 6]);
+        assert_eq!(block.instructions[0].successors[..], [entry + 6]);
     }
 
     fn exception_fixture() -> FunctionGraph {
@@ -1801,7 +1778,7 @@ mod tests {
         let block = |address, text| Block {
             start: address,
             instructions: vec![record(address, "c3", text, "return", vec![])],
-            successors: vec![],
+            successors: smallvec::smallvec![],
         };
         let mut graph = graph("pe", "x86_64", 0x1000, vec![block(0x1000, "ret")]);
         let record = PeExceptionScopeWitness {
@@ -1908,7 +1885,7 @@ mod tests {
             .insert(0, record(0x1000, "90", "nop", "next", vec![0x1001]));
         graph.instruction_count += 1;
         let detached = &mut graph.exception_cleanup.as_mut().unwrap().blocks;
-        detached[1].instructions[0].flow = "callback_return".to_owned();
+        detached[1].instructions[0].flow = "callback_return".into();
         let (encoded, index) = encode_indexed(&graph).unwrap();
         let streams = [
             encoded.structure.as_slice(),

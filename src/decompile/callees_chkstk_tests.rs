@@ -202,13 +202,17 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
             InstructionRecord {
                 address,
                 size: 4,
-                bytes: format!("{:08x}", word.swap_bytes()),
+                bytes: crate::analysis::RecordBytes::from_hex(&format!(
+                    "{:08x}",
+                    word.swap_bytes()
+                ))
+                .unwrap(),
                 text: String::new(),
-                flow: flow.to_owned(),
+                flow: flow.to_owned().into(),
                 successors: if flow == "return" {
-                    Vec::new()
+                    smallvec::SmallVec::new()
                 } else {
-                    vec![address + 4]
+                    smallvec::smallvec![address + 4]
                 },
                 thumb_it: None,
                 jump_table: None,
@@ -235,7 +239,7 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
         blocks: vec![Block {
             start: ENTRY,
             instructions,
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         }],
         exception_cleanup: None,
         call_targets: Vec::new(),
@@ -329,8 +333,10 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     // the frame-size expression. Leave x0 at 0x123 upon entering the call
     // and remove the later x0 write so the return observes that value.
     let mut saved_x0 = graph.clone();
-    saved_x0.blocks[0].instructions[1].bytes = "602480d2".to_owned(); // movz x0, #0x123
-    saved_x0.blocks[0].instructions[9].bytes = "1f2003d5".to_owned(); // nop
+    saved_x0.blocks[0].instructions[1].bytes =
+        crate::analysis::RecordBytes::from_hex("602480d2").unwrap(); // movz x0, #0x123
+    saved_x0.blocks[0].instructions[9].bytes =
+        crate::analysis::RecordBytes::from_hex("1f2003d5").unwrap(); // nop
     let returned_x0_is = |output: &pipeline::Output, predicate: fn(&Op) -> bool| {
         let function = output.ssa.hir().expect("native HIR");
         function.blocks.iter().any(|block| {
@@ -361,8 +367,8 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     let current = pipeline::Context::current();
     let mut saved_x12 = graph.clone();
     let instructions = &mut saved_x12.blocks[0].instructions;
-    instructions[1].bytes = "6c2480d2".to_owned(); // movz x12, #0x123
-    instructions[9].bytes = "e0030caa".to_owned(); // mov x0, x12
+    instructions[1].bytes = crate::analysis::RecordBytes::from_hex("6c2480d2").unwrap(); // movz x12, #0x123
+    instructions[9].bytes = crate::analysis::RecordBytes::from_hex("e0030caa").unwrap(); // mov x0, x12
 
     let recording = Recording::new(&Imports);
     let current_output = pipeline::run_with(&saved_x12, &current, &recording);
@@ -400,43 +406,45 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
         // readable-declarations, named-types, exact-casts, struct-types and
         // propagated-types, callee-types, array-types, cast-types, names
         // and return-types twins of the selection.
-        profile::with_mba_add(profile::with_use_types(profile::with_return_types(
-            profile::with_names(profile::with_cast_types(profile::with_array_types(
-                profile::with_callee_types(profile::with_propagated_types(
-                    profile::with_struct_types(profile::with_exact_casts(
-                        profile::with_named_types(profile::with_readable_declarations(
-                            profile::with_readable_structure(profile::with_inferred_types(
-                                profile::with_readable_text(profile::with_library_types(
-                                    profile::with_constant_literals(profile::with_objc_messages(
-                                        profile::with_qualified_abi_header(
-                                            profile::with_terminal_noreturn_abi(
-                                                profile::with_objc_arc_contracts(
-                                                    profile::with_explicit_call_arguments(
-                                                        profile::with_readable(
-                                                            profile::with_call_site_evidence(
-                                                                profile::system_float_values()
-                                                            )
-                                                        ),
-                                                    )
-                                                ),
-                                            )
-                                        ),
-                                    )),
+        profile::with_loads_read_once(profile::with_mba_carry_add(profile::with_unoptimized_switches(profile::with_source_returns(profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(profile::with_mba_add(profile::with_use_types(
+            profile::with_return_types(profile::with_names(profile::with_cast_types(
+                profile::with_array_types(profile::with_callee_types(
+                    profile::with_propagated_types(profile::with_struct_types(
+                        profile::with_exact_casts(profile::with_named_types(
+                            profile::with_readable_declarations(profile::with_readable_structure(
+                                profile::with_inferred_types(profile::with_readable_text(
+                                    profile::with_library_types(profile::with_constant_literals(
+                                        profile::with_objc_messages(
+                                            profile::with_qualified_abi_header(
+                                                profile::with_terminal_noreturn_abi(
+                                                    profile::with_objc_arc_contracts(
+                                                        profile::with_explicit_call_arguments(
+                                                            profile::with_readable(
+                                                                profile::with_call_site_evidence(
+                                                                    profile::system_float_values()
+                                                                )
+                                                            ),
+                                                        )
+                                                    ),
+                                                )
+                                            ),
+                                        )
+                                    ),)
                                 ))
                             ))
                         ))
                     ))
-                ))
+                )))
             )))
-        )))
+        ))))))))
     );
     assert!(unknown_at(&unverified, "x12", call_pc));
 
     // A generic indirect call in the same proved function still kills x12.
     let mut generic_call = saved_x12;
     let ordinary = &mut generic_call.blocks[0].instructions[2];
-    ordinary.bytes = "20003fd6".to_owned(); // blr x1
-    ordinary.flow = "indirect_call".to_owned();
+    ordinary.bytes = crate::analysis::RecordBytes::from_hex("20003fd6").unwrap(); // blr x1
+    ordinary.flow = "indirect_call".into();
     let ordinary_pc = ordinary.address;
     let generic_output = pipeline::run_with(&generic_call, &current, &Imports);
     assert_eq!(generic_output.profile, current_output.profile);
@@ -445,8 +453,8 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
 
     // x9 remains an ABI input with unknown post-call state.
     let instructions = &mut generic_call.blocks[0].instructions;
-    instructions[8].bytes = "1f2003d5".to_owned(); // nop
-    instructions[9].bytes = "e00309aa".to_owned(); // mov x0, x9
+    instructions[8].bytes = crate::analysis::RecordBytes::from_hex("1f2003d5").unwrap(); // nop
+    instructions[9].bytes = crate::analysis::RecordBytes::from_hex("e00309aa").unwrap(); // mov x0, x9
     let x9 = pipeline::run_with(&generic_call, &current, &Imports);
     assert!(unknown_at(&x9, "x9", call_pc));
 

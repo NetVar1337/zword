@@ -94,8 +94,8 @@ fn row_80_is_selected_only_for_graphs_with_a_schema_60_lift() {
     let instructions = &mut graph.blocks[0].instructions;
     instructions.truncate(1);
     instructions[0].size = 4;
-    instructions[0].flow = "next".to_owned();
-    instructions[0].bytes = "0080400c".to_owned(); // ld2 {v0.8b, v1.8b}, [x0]
+    instructions[0].flow = "next".into();
+    instructions[0].bytes = crate::analysis::RecordBytes::from_hex("0080400c").unwrap(); // ld2 {v0.8b, v1.8b}, [x0]
     let row = aarch64_pe_gaps();
     assert_eq!((row.id, row.ir_schema), (AARCH64_PE_GAPS_PROFILE, 60));
     assert_eq!(for_graph(row, &graph), row);
@@ -112,7 +112,8 @@ fn row_80_is_selected_only_for_graphs_with_a_schema_60_lift() {
         ("elf", "0040400c"),
     ] {
         graph.format = format.to_owned();
-        graph.blocks[0].instructions[0].bytes = bytes.to_owned();
+        graph.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex(bytes).unwrap();
         assert_eq!(
             for_graph(row, &graph),
             for_graph(pe_catch_continuation(), &graph),

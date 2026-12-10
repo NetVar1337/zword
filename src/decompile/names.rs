@@ -36,11 +36,11 @@
 //! is inferred from its uses, as for every constant literal (basis
 //! `assumed`). An inferred function start says so in its comment.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::calls::{ArgPlace, CallTable, Callee, CalleeSource, Source};
 use super::hir::{Function, ValueId};
-use super::literals::{Shape, Shown, StringWindow, Uses};
+use super::literals::{Reserved, Shape, Shown, StringWindow, Uses};
 use super::protos;
 
 /// Bytes of the code scanned for landing instructions per image.
@@ -261,7 +261,7 @@ pub(crate) fn resolve(
     // Data the text only reads or writes through: named where it does so
     // (`Constants::place`), and left a constant for every other rule.
     let places = std::cell::RefCell::new(super::id_hash::IdMap::default());
-    let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &HashSet<String>| {
+    let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &Reserved<'_>| {
         if uses.other || uses.offset || !computed(function, ir, id, address) {
             return None;
         }
@@ -370,7 +370,7 @@ fn shown(
     address: u64,
     bits: u16,
     uses: Uses,
-    reserved: &HashSet<String>,
+    reserved: &Reserved<'_>,
 ) -> Option<Shown> {
     let as_value = uses.value || uses.compare;
     let cast = |text: String| {

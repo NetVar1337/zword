@@ -25,6 +25,7 @@
 //! The work is bounded per function: at most [`MAX_CONSTANTS`] constants
 //! are looked up and at most [`MAX_BYTES`] section bytes read.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use super::by_value::ByValue;
@@ -251,7 +252,7 @@ impl Constants {
         function: &Function,
         source: &dyn LiteralSource,
         users: &ByValue<User>,
-        reserved: &HashSet<String>,
+        reserved: &Reserved<'_>,
     ) {
         let mut loads: Vec<(ValueId, u64, &ImportPointer)> = Vec::new();
         for block in &function.blocks {
@@ -358,7 +359,31 @@ pub(crate) struct Uses {
 /// A later layer's rule for a constant no rule here prints (the names
 /// layer, `super::names`): the constant, its address and width, how it is
 /// used, and the names the text already gives a meaning.
-pub(crate) type Hook<'a> = &'a dyn Fn(ValueId, u64, u16, Uses, &HashSet<String>) -> Option<Shown>;
+pub(crate) type Hook<'a> = &'a dyn Fn(ValueId, u64, u16, Uses, &Reserved<'_>) -> Option<Shown>;
+
+/// The names the text of a function already gives a meaning
+/// (`reserved_names`), worked out the first time a name is checked: most
+/// functions print no name that needs the check.
+pub(crate) struct Reserved<'f> {
+    function: &'f Function,
+    names: OnceCell<HashSet<String>>,
+}
+
+impl<'f> Reserved<'f> {
+    fn new(function: &'f Function) -> Self {
+        Self {
+            function,
+            names: OnceCell::new(),
+        }
+    }
+
+    /// Whether the text already gives `name` a meaning.
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.names
+            .get_or_init(|| reserved_names(self.function))
+            .contains(name)
+    }
+}
 
 /// A reader of a value: a value of a block or a block's terminator.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -429,7 +454,7 @@ pub(crate) fn resolve_layered(
         return out;
     }
     let users = users(function);
-    let reserved = reserved_names(function);
+    let reserved = Reserved::new(function);
     for id in candidates {
         let Some(address) = candidate(function, id) else {
             continue;
@@ -513,7 +538,7 @@ pub(crate) fn resolve_layered(
             }
             continue;
         };
-        if !identifier(&name) || generated_name(&name) || reserved.contains(name.as_str()) {
+        if !identifier(&name) || generated_name(&name) || reserved.contains(&name) {
             continue;
         }
         let offset = address - start;
@@ -551,11 +576,11 @@ fn function_name(
     address: u64,
     bits: u16,
     value: bool,
-    reserved: &HashSet<String>,
+    reserved: &Reserved<'_>,
 ) -> Option<Shown> {
     let (name, inferred) = callees.function_start(address)?;
     let generated = format!("sub_{address:x}");
-    let name = if identifier(&name) && !reserved.contains(name.as_str()) {
+    let name = if identifier(&name) && !reserved.contains(&name) {
         name
     } else {
         generated.clone()

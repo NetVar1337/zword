@@ -539,7 +539,11 @@ pub fn summarize(
                     .find(|(loc, _)| matches!(loc, RetLoc::Integer(_)))
                 {
                     return_register = Some(function.var_name(var));
-                    if returned_value(function, var, value) {
+                    // A pair (the pair-results layer) is a value whatever
+                    // its low half is.
+                    if returned_value(function, var, value)
+                        || super::emit::pair_returned(function, values).is_some()
+                    {
                         with_value += 1;
                     }
                 }

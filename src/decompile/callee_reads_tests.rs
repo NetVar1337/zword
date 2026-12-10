@@ -194,7 +194,11 @@ fn registers_in_place_at_a_jump_out_are_forwarded() {
 
 #[test]
 fn forwarding_is_followed_through_chains_without_looping() {
-    let body = |direct: u32, forwarded: Vec<(u64, u32)>| BodyReads { direct, forwarded };
+    let body = |direct: u32, forwarded: Vec<(u64, u32)>| BodyReads {
+        direct,
+        forwarded,
+        exact: false,
+    };
     // A hands RCX and RDX to B; B reads RDX and hands RCX back to A. Only
     // RDX is read anywhere on the chain.
     let table = |address: u64| match address {
@@ -264,11 +268,13 @@ fn one_answer_looks_at_a_bounded_number_of_bodies() {
                 BodyReads {
                     direct: 0,
                     forwarded: (1..=200).map(|destination| (destination, 1)).collect(),
+                    exact: false,
                 }
             } else {
                 BodyReads {
                     direct: u32::from(address == reader),
                     forwarded: Vec::new(),
+                    exact: false,
                 }
             })
         }
@@ -350,4 +356,43 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
     assert!(reads.body(0x1000, convention).is_some());
     assert!(reads.argument_reads(0x1000, convention).is_some());
     assert!(!remembered(&reads));
+}
+
+/// An exact empty answer needs every body on the way to be exact: one
+/// that only hands its registers on to a function reading none of them
+/// reads none; an inexact body anywhere leaves no exact answer.
+#[test]
+fn exact_reads_follow_only_exact_bodies() {
+    let body = |direct: u32, forwarded: Vec<(u64, u32)>, exact: bool| BodyReads {
+        direct,
+        forwarded,
+        exact,
+    };
+    let table = |inexact: u64| {
+        move |address: u64| {
+            Some(match address {
+                // Hands r1 and r2 to 2 and r0 to 3.
+                1 => body(0, vec![(2, 0b0110), (3, 0b0001)], inexact != 1),
+                // Reads nothing and hands r1 back to 1 (a cycle).
+                2 => body(0, vec![(1, 0b0010)], inexact != 2),
+                3 => body(0, Vec::new(), inexact != 3),
+                _ => return None,
+            })
+        }
+    };
+    assert_eq!(resolve_exact_reads(1, table(0)), Some(0));
+    for inexact in [1, 2, 3] {
+        assert_eq!(resolve_exact_reads(1, table(inexact)), None, "{inexact}");
+    }
+    // A read anywhere on the chain is in the answer.
+    let reads_r2 = |address: u64| {
+        Some(match address {
+            1 => body(0, vec![(2, 0b0110)], true),
+            _ => body(0b0100, Vec::new(), true),
+        })
+    };
+    assert_eq!(resolve_exact_reads(1, reads_r2), Some(0b0100));
+    // A destination without an answer leaves none.
+    let missing = |address: u64| (address == 1).then(|| body(0, vec![(9, 1)], true));
+    assert_eq!(resolve_exact_reads(1, missing), None);
 }

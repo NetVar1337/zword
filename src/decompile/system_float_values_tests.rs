@@ -60,8 +60,8 @@ fn graph(
             let mut record = template.clone();
             record.address = address;
             record.size = bytes.len() as u32;
-            record.bytes = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            record.flow = "next".to_owned();
+            record.bytes = crate::analysis::RecordBytes::new(&bytes);
+            record.flow = "next".into();
             record.text = String::new();
             record.successors.clear();
             address += bytes.len() as u64;
@@ -587,6 +587,8 @@ fn unread(float_handed_on: bool) -> super::return_uses::UnreadResult {
         calls: vec![ENTRY + 0x4000],
         jumps: Vec::new(),
         float_handed_on,
+        vector: None,
+        handed_on: Vec::new(),
     }
 }
 

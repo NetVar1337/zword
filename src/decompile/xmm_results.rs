@@ -115,6 +115,11 @@ pub(crate) enum FloatConvention {
     /// Go's register ABI on arm64: V0 is the first floating-point result
     /// register, with no positional argument reading.
     GoInternalArm64,
+    /// The hard-float AAPCS32 (semantic row 85): D0 returns (S0 for a
+    /// float); D0 to D7 hold the floating-point arguments, S0-S15 two to a
+    /// register. Only the parameter list and the returns read it; this
+    /// pass itself runs under rows 74 and 83 only.
+    Aapcs32Vfp,
 }
 
 impl FloatConvention {
@@ -127,6 +132,7 @@ impl FloatConvention {
             CallConvention::Aapcs64 => Some(Self::Aapcs64),
             CallConvention::GoInternalAmd64 => Some(Self::GoInternalAmd64),
             CallConvention::GoInternalArm64 => Some(Self::GoInternalArm64),
+            CallConvention::Aapcs32Vfp => Some(Self::Aapcs32Vfp),
             _ => None,
         }
     }
@@ -141,6 +147,9 @@ impl FloatConvention {
             ],
             Self::Aapcs64 => &["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"],
             Self::GoInternalAmd64 | Self::GoInternalArm64 => &[],
+            Self::Aapcs32Vfp => &[
+                "arm_d0", "arm_d1", "arm_d2", "arm_d3", "arm_d4", "arm_d5", "arm_d6", "arm_d7",
+            ],
         }
     }
 
@@ -149,6 +158,7 @@ impl FloatConvention {
         match self {
             Self::MicrosoftX64 | Self::SysVAmd64 | Self::GoInternalAmd64 => "xmm0",
             Self::Aapcs64 | Self::GoInternalArm64 => "v0",
+            Self::Aapcs32Vfp => "arm_d0",
         }
     }
 
@@ -158,6 +168,7 @@ impl FloatConvention {
         match self {
             Self::MicrosoftX64 | Self::SysVAmd64 | Self::GoInternalAmd64 => "rax",
             Self::Aapcs64 | Self::GoInternalArm64 => "x0",
+            Self::Aapcs32Vfp => "arm_r0",
         }
     }
 
@@ -507,6 +518,10 @@ pub struct Sites {
     /// The return instructions the return register reaches with such a
     /// value.
     pub returns: BTreeSet<u64>,
+    /// The return instructions at which the builder observes the second
+    /// integer return register (the pair-results layer, `pair_results`):
+    /// every return of a function that leaves a value it wrote there.
+    pub second_returns: BTreeSet<u64>,
 }
 
 impl Sites {
@@ -514,10 +529,14 @@ impl Sites {
         arguments: BTreeMap::new(),
         spare: BTreeMap::new(),
         returns: BTreeSet::new(),
+        second_returns: BTreeSet::new(),
     };
 
     pub fn is_empty(&self) -> bool {
-        self.arguments.is_empty() && self.spare.is_empty() && self.returns.is_empty()
+        self.arguments.is_empty()
+            && self.spare.is_empty()
+            && self.returns.is_empty()
+            && self.second_returns.is_empty()
     }
 
     /// The XMM registers listed for the call or jump at `address`, of
@@ -1971,8 +1990,8 @@ mod tests {
             let mut record = template.clone();
             record.address = address;
             record.size = bytes.len() as u32;
-            record.bytes = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            record.flow = "next".to_owned();
+            record.bytes = crate::analysis::RecordBytes::new(&bytes);
+            record.flow = "next".into();
             record.text = String::new();
             address += bytes.len() as u64;
             graph.blocks[0].instructions.push(record);

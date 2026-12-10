@@ -982,10 +982,10 @@ mod tests {
         let record = InstructionRecord {
             address: 0x1000,
             size: bytes.len() as u32,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(&bytes),
             text: String::new(),
-            flow: String::new(),
-            successors: Vec::new(),
+            flow: Default::default(),
+            successors: smallvec::SmallVec::new(),
             jump_table: None,
             go_call: None,
             thumb_it: None,
