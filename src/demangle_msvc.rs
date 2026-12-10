@@ -645,7 +645,11 @@ fn type_nodes(ty: &Ty) -> usize {
         Ty::Qualified { ty, .. } => type_nodes(ty),
         Ty::Function(sig) => {
             sig.ret.as_ref().map_or(0, type_nodes)
-                + sig.params.iter().map(|(_, ty)| type_nodes(ty)).sum::<usize>()
+                + sig
+                    .params
+                    .iter()
+                    .map(|(_, ty)| type_nodes(ty))
+                    .sum::<usize>()
         }
         _ => 0,
     }

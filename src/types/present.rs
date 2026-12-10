@@ -4954,7 +4954,12 @@ mod tests {
         );
         let (shown, summary) = shown_lines(&set, &[h3_header(), body], true);
         assert_eq!(shown[1], "    return self + 0x198;");
-        assert!(!summary["pointer_steps"]["unresolved"].as_array().unwrap().is_empty());
+        assert!(
+            !summary["pointer_steps"]["unresolved"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A prototype parameter without a name (a decorated C++ name states
