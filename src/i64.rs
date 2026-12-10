@@ -10,7 +10,7 @@ mod types;
 
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -23,6 +23,15 @@ pub use id1::Range;
 
 /// The maximum compressed or expanded size of one database section.
 const MAX_SECTION_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug)]
+struct Limit(&'static str);
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Limit {}
 
 /// Raw ID0 records and ID1 ranges from a version 6 64-bit database.
 #[derive(Default)]
@@ -94,6 +103,8 @@ pub struct Inventory {
     no_til: bool,
     function_partial: Vec<&'static str>,
     name_partial: Vec<&'static str>,
+    id1_partial: Option<&'static str>,
+    type_partial: Option<&'static str>,
 }
 
 impl Inventory {
@@ -114,35 +125,62 @@ impl Inventory {
         );
         ensure!((1..=256).contains(&limit), "i64 page limit must be 1..=256");
         if section == "types" {
-            if self.types.is_none() && !self.no_til {
-                match read_til(path)? {
-                    Some(til) => {
-                        self.types =
-                            Some(types::inventory(&til).context("parsing TIL type inventory")?)
+            if self.types.is_none() && !self.no_til && self.type_partial.is_none() {
+                match read_til(path)
+                    .and_then(|til| til.map(|til| types::inventory(&til)).transpose())
+                {
+                    Ok(Some(rows)) => self.types = Some(rows),
+                    Ok(None) => self.no_til = true,
+                    Err(error) => {
+                        if let Some(limit) = error.downcast_ref::<Limit>() {
+                            self.type_partial = Some(limit.0);
+                        } else {
+                            return Err(error);
+                        }
                     }
-                    None => self.no_til = true,
                 }
             }
+            let mut page =
+                inventory_page(section, self.types.as_deref().unwrap_or(&[]), offset, limit)?;
             if self.no_til {
-                let mut page = inventory_page(section, &[], offset, limit)?;
                 page["availability"] = json!("no_til_section");
-                return Ok(page);
             }
-            return inventory_page(section, self.types.as_deref().unwrap(), offset, limit);
+            mark_partial(
+                &mut page,
+                &self.type_partial.into_iter().collect::<Vec<_>>(),
+            );
+            return Ok(page);
         }
         let need_id0 = matches!(section, "records" | "functions" | "names") && !self.records_loaded;
         let need_id1 = matches!(section, "ranges" | "flags" | "names") && !self.ranges_loaded;
-        if need_id0 || need_id1 {
-            let parsed = Database::open_sections(path, need_id0, need_id1)?;
-            if need_id0 {
-                self.db.records = parsed.records;
-                self.db.partial = parsed.partial;
-                self.records_loaded = true;
+        if need_id0 {
+            match Database::open_sections(path, true, false) {
+                Ok(parsed) => {
+                    self.db.records = parsed.records;
+                    self.db.partial = parsed.partial;
+                }
+                Err(error) => {
+                    if let Some(limit) = error.downcast_ref::<Limit>() {
+                        self.db.partial = Some(limit.0);
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
-            if need_id1 {
-                self.db.ranges = parsed.ranges;
-                self.ranges_loaded = true;
+            self.records_loaded = true;
+        }
+        if need_id1 {
+            match Database::open_sections(path, false, true) {
+                Ok(parsed) => self.db.ranges = parsed.ranges,
+                Err(error) => {
+                    if let Some(limit) = error.downcast_ref::<Limit>() {
+                        self.id1_partial = Some(limit.0);
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
+            self.ranges_loaded = true;
         }
         let db = &self.db;
         if section == "functions" {
@@ -177,6 +215,7 @@ impl Inventory {
             let mut page = inventory_page(section, self.names.as_deref().unwrap(), offset, limit)?;
             let mut reasons = self.name_partial.clone();
             reasons.extend(db.partial);
+            reasons.extend(self.id1_partial);
             mark_partial(&mut page, &reasons);
             return Ok(page);
         }
@@ -239,9 +278,12 @@ impl Inventory {
             "next_offset": (next < total).then_some(next),
             "rows": rows,
         });
-        if section == "records" {
-            mark_partial(&mut page, &db.partial.into_iter().collect::<Vec<_>>());
-        }
+        let reasons: Vec<_> = match section {
+            "records" => db.partial.into_iter().collect(),
+            "ranges" | "flags" => self.id1_partial.into_iter().collect(),
+            _ => Vec::new(),
+        };
+        mark_partial(&mut page, &reasons);
         Ok(page)
     }
 }
@@ -258,35 +300,65 @@ fn mark_partial(page: &mut Value, reasons: &[&str]) {
     }
 }
 
+struct SizeLimit {
+    size: usize,
+    limit: usize,
+}
+impl Write for SizeLimit {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > self.limit - self.size {
+            return Err(std::io::Error::other("size limit"));
+        }
+        self.size += data.len();
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_size(value: &Value, limit: usize) -> Option<usize> {
+    let mut counter = SizeLimit { size: 0, limit };
+    serde_json::to_writer(&mut counter, value)
+        .ok()
+        .map(|()| counter.size)
+}
+
 fn inventory_page(section: &str, rows: &[Value], offset: usize, limit: usize) -> Result<Value> {
     let total = rows.len();
     let start = offset.min(total);
     let mut page = Vec::new();
     let mut size = 0usize;
-    for mut row in rows.iter().skip(start).take(limit).cloned() {
-        let mut row_size = serde_json::to_vec(&row)?.len();
-        if row_size > 256 * 1024 {
-            if let Some(fields) = row.as_object_mut() {
-                for value in fields.values_mut() {
+    for source in rows.iter().skip(start).take(limit) {
+        let (row, row_size) = if let Some(size) = serialized_size(source, 256 * 1024) {
+            (source.clone(), size)
+        } else {
+            let mut fields = serde_json::Map::new();
+            if let Some(source) = source.as_object() {
+                for (key, value) in source {
                     if let Some(text) = value.as_str() {
-                        if text.len() > 16 * 1024 {
-                            let mut end = 16 * 1024;
-                            while !text.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            *value = json!(&text[..end]);
+                        let mut end = text.len().min(16 * 1024);
+                        while !text.is_char_boundary(end) {
+                            end -= 1;
                         }
+                        fields.insert(key.clone(), json!(&text[..end]));
+                    } else if serialized_size(value, 16 * 1024).is_some() {
+                        fields.insert(key.clone(), value.clone());
                     }
                 }
-                fields.insert("truncated".into(), json!(true));
-                fields.insert("reason".into(), json!("row_exceeds_response_size_limit"));
             }
-            row_size = serde_json::to_vec(&row)?.len();
-            if row_size > 256 * 1024 {
-                row = json!({"truncated": true, "reason": "row_exceeds_response_size_limit"});
-                row_size = serde_json::to_vec(&row)?.len();
-            }
-        }
+            fields.insert("truncated".into(), json!(true));
+            fields.insert("reason".into(), json!("row_exceeds_response_size_limit"));
+            let mut row = Value::Object(fields);
+            let row_size = match serialized_size(&row, 256 * 1024) {
+                Some(size) => size,
+                None => {
+                    row = json!({"truncated": true, "reason": "row_exceeds_response_size_limit"});
+                    serialized_size(&row, 256 * 1024).unwrap()
+                }
+            };
+            (row, row_size)
+        };
         if !page.is_empty() && size + row_size > 256 * 1024 {
             break;
         }
@@ -338,6 +410,10 @@ fn read_til(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 fn read_section(file: &mut File, file_len: u64, offset: u64) -> Result<Vec<u8>> {
+    read_section_limited(file, file_len, offset, MAX_SECTION_BYTES)
+}
+
+fn read_section_limited(file: &mut File, file_len: u64, offset: u64, max: u64) -> Result<Vec<u8>> {
     ensure!(
         offset >= 32 && offset.checked_add(9).is_some_and(|end| end <= file_len),
         "invalid section offset"
@@ -347,30 +423,36 @@ fn read_section(file: &mut File, file_len: u64, offset: u64) -> Result<Vec<u8>> 
     file.read_exact(&mut header)?;
     let length = u64::from_le_bytes(header[1..].try_into()?);
     ensure!(
-        length <= MAX_SECTION_BYTES
-            && offset
-                .checked_add(9)
-                .and_then(|start| start.checked_add(length))
-                .is_some_and(|end| end <= file_len),
+        offset
+            .checked_add(9)
+            .and_then(|start| start.checked_add(length))
+            .is_some_and(|end| end <= file_len),
         "invalid section length"
     );
+    ensure!(
+        matches!(header[0], 0 | 2),
+        "unsupported IDA section compression {}",
+        header[0]
+    );
+    if length > max {
+        return Err(Limit("section_compressed_bytes_limit").into());
+    }
     let input = file.take(length);
     let mut output = Vec::new();
     match header[0] {
         0 => {
-            input.take(MAX_SECTION_BYTES + 1).read_to_end(&mut output)?;
+            input.take(max + 1).read_to_end(&mut output)?;
         }
         2 => {
             ZlibDecoder::new(input)
-                .take(MAX_SECTION_BYTES + 1)
+                .take(max + 1)
                 .read_to_end(&mut output)?;
         }
         codec => bail!("unsupported IDA section compression {codec}"),
     }
-    ensure!(
-        output.len() as u64 <= MAX_SECTION_BYTES,
-        "expanded IDA section exceeds size limit"
-    );
+    if output.len() as u64 > max {
+        return Err(Limit("section_expanded_bytes_limit").into());
+    }
     Ok(output)
 }
 
@@ -501,6 +583,81 @@ mod tests {
         assert_eq!(page["rows"][0]["truncated"], true);
         assert_eq!(page["rows"][0]["name"].as_str().unwrap().len(), 16 * 1024);
         assert_eq!(page["next_offset"], 1);
+    }
+
+    #[test]
+    fn section_limit_is_partial_but_bad_length_is_an_error() {
+        let mut bytes = fixture();
+        let length = MAX_SECTION_BYTES + 1;
+        bytes[97..105].copy_from_slice(&length.to_le_bytes());
+        with_database(&bytes, |path| {
+            assert!(query(path, "records", 0, 1).is_err());
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_len(105 + length).unwrap();
+            let page = query(path, "records", 0, 1).unwrap();
+            assert_eq!(page["partial"], true);
+            assert_eq!(page["partial_reasons"][0], "section_compressed_bytes_limit");
+            assert_eq!(page["rows"], json!([]));
+        });
+    }
+
+    #[test]
+    fn expanded_section_cap_is_distinct_from_corrupt_zlib() {
+        use flate2::{Compression, write::ZlibEncoder};
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&[0; 1024]).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut bytes = vec![0; 32];
+        bytes.push(2);
+        bytes.extend((compressed.len() as u64).to_le_bytes());
+        bytes.extend(compressed);
+        with_database(&bytes, |path| {
+            let mut file = File::open(path).unwrap();
+            let error = read_section_limited(&mut file, bytes.len() as u64, 32, 64).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<Limit>().unwrap().0,
+                "section_expanded_bytes_limit"
+            );
+        });
+        bytes[41] = 0xff;
+        with_database(&bytes, |path| {
+            let mut file = File::open(path).unwrap();
+            let error = read_section_limited(&mut file, bytes.len() as u64, 32, 64).unwrap_err();
+            assert!(error.downcast_ref::<Limit>().is_none());
+        });
+    }
+
+    #[test]
+    fn til_count_cap_is_a_cached_partial_page() {
+        let mut til = b"IDATIL".to_vec();
+        til.extend(0x12u32.to_le_bytes());
+        til.extend(0x10u32.to_le_bytes());
+        til.extend([0, 0, 0, 0, 4, 1, 0, 0]);
+        til.extend([0; 8]);
+        til.extend(3u32.to_le_bytes());
+        let record = [
+            0xff, 0xff, 0xff, 0xff, b'T', 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x17, 0, 0, 0, 0, 1,
+        ];
+        let count = 100_001u32;
+        til.extend(count.to_le_bytes());
+        til.extend((record.len() as u32 * count).to_le_bytes());
+        for _ in 0..count {
+            til.extend(record);
+        }
+        let mut bytes = fixture();
+        let til_offset = bytes.len() as u64;
+        bytes[48..56].copy_from_slice(&til_offset.to_le_bytes());
+        bytes.push(0);
+        bytes.extend((til.len() as u64).to_le_bytes());
+        bytes.extend(til);
+        with_database(&bytes, |path| {
+            let mut inventory = Inventory::default();
+            let page = inventory.query(path, "types", 0, 1).unwrap();
+            assert_eq!(page["partial_reasons"][0], "til_record_count_limit");
+            assert_eq!(page["rows"], json!([]));
+            std::fs::write(path, b"changed").unwrap();
+            assert_eq!(inventory.query(path, "types", 0, 1).unwrap(), page);
+        });
     }
 
     #[test]

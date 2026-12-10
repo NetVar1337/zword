@@ -50,17 +50,20 @@ impl<'a> Reader<'a> {
 fn bucket(input: &mut Reader<'_>, zipped: bool) -> Result<(usize, Vec<u8>)> {
     let count = input.u32()? as usize;
     let len = input.u32()? as usize;
-    ensure!(
-        count <= MAX_TYPES && len <= MAX_BUCKET,
-        "TIL bucket exceeds inventory limits"
-    );
-    if zipped && (count != 0 || len != 0) {
-        let compressed_len = input.u32()? as usize;
-        ensure!(
-            compressed_len <= MAX_BUCKET,
-            "compressed TIL bucket exceeds limit"
-        );
-        let compressed = input.take(compressed_len)?;
+    let compressed_len = if zipped && (count != 0 || len != 0) {
+        Some(input.u32()? as usize)
+    } else {
+        None
+    };
+    let stored = input.take(compressed_len.unwrap_or(len))?;
+    if count > MAX_TYPES {
+        return Err(super::Limit("til_record_count_limit").into());
+    }
+    if len > MAX_BUCKET || compressed_len.is_some_and(|size| size > MAX_BUCKET) {
+        return Err(super::Limit("til_bucket_bytes_limit").into());
+    }
+    if let Some(compressed_len) = compressed_len {
+        let compressed = stored;
         let mut decoder = ZlibDecoder::new(compressed);
         let mut bytes = Vec::new();
         (&mut decoder)
@@ -72,7 +75,7 @@ fn bucket(input: &mut Reader<'_>, zipped: bool) -> Result<(usize, Vec<u8>)> {
         );
         Ok((count, bytes))
     } else {
-        Ok((count, input.take(len)?.to_vec()))
+        Ok((count, stored.to_vec()))
     }
 }
 
@@ -131,7 +134,9 @@ pub(super) fn inventory(til: &[u8]) -> Result<Vec<Value>> {
                 if src == u32::MAX {
                     break;
                 }
-                ensure!(aliases.len() < MAX_TYPES, "too many TIL aliases");
+                if aliases.len() == MAX_TYPES {
+                    return Err(super::Limit("til_alias_count_limit").into());
+                }
                 let dst = input.u32()?;
                 ensure!(src < next && dst < next, "invalid TIL ordinal alias");
                 aliases.push((src, dst));

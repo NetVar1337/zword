@@ -27,6 +27,10 @@ fn u64_at(data: &[u8], offset: usize) -> Result<u64> {
 }
 
 pub(super) fn parse(data: &[u8]) -> Result<Vec<Range>> {
+    parse_limited(data, MAX_FLAGS)
+}
+
+fn parse_limited(data: &[u8], max_flags: usize) -> Result<Vec<Range>> {
     ensure!(data.len() >= PAGE, "truncated ID1 header page");
     let (count, pages, header, entry, explicit_offsets) = match &data[..4] {
         b"VA*\0" => {
@@ -78,7 +82,6 @@ pub(super) fn parse(data: &[u8]) -> Result<Vec<Range>> {
         total = total
             .checked_add(len)
             .ok_or_else(|| anyhow::anyhow!("ID1 range size overflow"))?;
-        ensure!(total <= MAX_FLAGS, "ID1 has too many flags");
         let offset = if explicit_offsets {
             usize::try_from(u64_at(data, at + 16)?)?
         } else {
@@ -94,6 +97,9 @@ pub(super) fn parse(data: &[u8]) -> Result<Vec<Range>> {
             offset >= PAGE && finish <= page_end,
             "ID1 range data outside section"
         );
+        if total > max_flags {
+            return Err(super::Limit("id1_flags_limit").into());
+        }
         spans.push((offset, finish));
         let flags = data[offset..finish]
             .chunks_exact(4)
@@ -149,6 +155,26 @@ mod tests {
         data[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse(&data).is_err());
         assert!(parse(&data[..PAGE - 1]).is_err());
+    }
+
+    #[test]
+    fn flag_cap_is_distinct_from_invalid_range_data() {
+        let mut data = vec![0; PAGE * 2];
+        data[..4].copy_from_slice(b"VA*\0");
+        data[4..8].copy_from_slice(&3u32.to_le_bytes());
+        data[8..12].copy_from_slice(&1u32.to_le_bytes());
+        data[12..16].copy_from_slice(&2048u32.to_le_bytes());
+        data[16..20].copy_from_slice(&2u32.to_le_bytes());
+        data[20..28].copy_from_slice(&0x1000u64.to_le_bytes());
+        data[28..36].copy_from_slice(&0x1001u64.to_le_bytes());
+        let error = parse_limited(&data, 0).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<super::super::Limit>().unwrap().0,
+            "id1_flags_limit"
+        );
+        data[28..36].copy_from_slice(&0x4000u64.to_le_bytes());
+        let error = parse_limited(&data, 0).unwrap_err();
+        assert!(error.downcast_ref::<super::super::Limit>().is_none());
     }
 
     #[test]
