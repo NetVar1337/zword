@@ -28,6 +28,8 @@ Method IMPs are named `-[Class selector]`, `+[Class selector]` and `-[Class(Cate
 
 From sweep v136, the discovery of a Mach-O arm64 sweep starts a function at each of these addresses, as the function index does: a method implementation or metadata access function that no decoded call, symbol or `LC_FUNCTION_STARTS` entry reaches is still a sweep candidate, with the evidence `macho_objc_metadata` or `macho_swift_metadata`. Plans made before v136 keep their candidates and sweep ids. The discovery the function index and the code index are built from does not seed these starts (the function index adds them from its own read of the metadata), so those indexes are unchanged.
 
+From sweep v140, discovery also starts a function at each function-entry row of the compact unwind index (`__TEXT,__unwind_info`), with the evidence `unwind_table`. This can find functions with no direct callers. It cannot find every function: ld64 can combine adjacent functions that have the same unwind encoding and no language-specific data (LSDA) into one row. A row whose LSDA descriptor cannot be matched still supplies a start. Plans made under v136 keep their candidates and sweep IDs.
+
 ## Message sends
 
 See "Objective-C message sends" in `docs/pseudocode-semantics.md`.
