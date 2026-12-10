@@ -240,6 +240,39 @@ fn leavew_profile_keeps_the_selected_schema_and_old_results() {
 }
 
 #[test]
+fn i386_leavew_keeps_abi_and_other_instruction_semantics() {
+    use crate::ir::{LiftStatus, lift_function_for_profile};
+    let before = profile::with_x86_leavew(profile::with_loads_read_once(
+        profile::before_loads_read_once(),
+    ));
+    for format in ["elf", "pe", "xbe"] {
+        let instructions: &[&[u8]] = &[&[0x66, 0xc9], &[0xff, 0xd0], RET];
+        let mut graph = graph(format, "i386", 0x1000, &[(instructions, &[])]);
+        graph.blocks[0].instructions[1].flow = "call".into();
+        let old = profile::for_graph(before, &graph);
+        let selected = profile::for_graph(profile::current(), &graph);
+        assert_eq!(old.ir_schema, selected.ir_schema);
+        assert_eq!(old.passes, selected.passes);
+        assert_eq!(profile::profile(selected.id), Some(selected));
+        assert_eq!(
+            profile::for_graph_with_callees(profile::current(), &graph, &NoCallees),
+            selected
+        );
+        let prior = lift_function_for_profile(&graph, old);
+        let current = lift_function_for_profile(&graph, selected);
+        assert_ne!(prior.blocks[0].instructions[0].status, LiftStatus::Exact);
+        assert_eq!(current.blocks[0].instructions[0].status, LiftStatus::Exact);
+        assert_eq!(
+            serde_json::to_value(&prior.blocks[0].instructions[1]).unwrap(),
+            serde_json::to_value(&current.blocks[0].instructions[1]).unwrap()
+        );
+        if format != "pe" {
+            assert!(selected.ir_schema < crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+        }
+    }
+}
+
+#[test]
 fn row_83_is_selected_for_system_v_and_aapcs64_graphs_only() {
     // A System V AMD64 ELF function is row 83: the top-level row of a
     // graph of its format and architecture.

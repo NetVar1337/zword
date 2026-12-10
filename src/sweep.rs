@@ -919,6 +919,13 @@ fn x86_leavew_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+fn i386_leavew_key(key: ProfileKey) -> ProfileKey {
+    let mut key = newest_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    key.semantic_profile = semantic_profiles::with_i386_leavew(semantic).id;
+    key
+}
+
 fn newest_key_for_snapshot(key: ProfileKey, path: &Path) -> ProfileKey {
     let mut header = [0u8; 20];
     let x86 = File::open(path)
@@ -934,7 +941,13 @@ fn newest_key_for_snapshot(key: ProfileKey, path: &Path) -> ProfileKey {
                     key.name.as_str(),
                     PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
                 )));
-    if x86 {
+    let i386 =
+        (header.starts_with(b"\x7fELF") && header[4..6] == [1, 1] && header[18..20] == [3, 0])
+            || (header.starts_with(b"MZ") && key.name == PE_I386_IMPORT_THUNKS_SWEEP_PROFILE)
+            || header.starts_with(crate::xbe::MAGIC);
+    if i386 {
+        i386_leavew_key(key)
+    } else if x86 {
         x86_leavew_key(key)
     } else {
         newest_key(key)
@@ -2534,8 +2547,11 @@ fn prepare_sweep_without_snapshot(
         profile(MACHO_ACTION_PAD_SWEEP_PROFILE),
     ]
     .into_iter()
-    .flat_map(|key| std::iter::once(x86_leavew_key(key.clone())).chain(detached_semantic_keys(key)))
-    {
+    .flat_map(|key| {
+        std::iter::once(i386_leavew_key(key.clone()))
+            .chain(std::iter::once(x86_leavew_key(key.clone())))
+            .chain(detached_semantic_keys(key))
+    }) {
         let sweep_id = profile_id_for(plan_limits(limits, &existing_profile), &existing_profile)?;
         if sweep_dir(root, binary_id, &sweep_id)?
             .join("manifest.json")
@@ -2610,8 +2626,11 @@ fn prepare_earlier_sweep_without_snapshot(
         current_profile(),
     ]
     .into_iter()
-    .flat_map(|key| std::iter::once(x86_leavew_key(key.clone())).chain(detached_semantic_keys(key)))
-    {
+    .flat_map(|key| {
+        std::iter::once(i386_leavew_key(key.clone()))
+            .chain(std::iter::once(x86_leavew_key(key.clone())))
+            .chain(detached_semantic_keys(key))
+    }) {
         let sweep_id = profile_id_for(plan_limits(limits, &existing_profile), &existing_profile)?;
         if sweep_dir(root, binary_id, &sweep_id)?
             .join("manifest.json")
@@ -4214,7 +4233,8 @@ impl SweepRunner {
                         || *key == unoptimized_switches_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name))
-                        || *key == x86_leavew_key(profile(&key.name)))
+                        || *key == x86_leavew_key(profile(&key.name))
+                        || *key == i386_leavew_key(profile(&key.name)))
             });
         let batched = manifest.has_batch_results();
         let analysis_profile = match manifest.profile_version.as_deref() {
@@ -8343,6 +8363,25 @@ mod tests {
         let base = profile(ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE);
         let old = newest_key(base.clone());
         let new = x86_leavew_key(base.clone());
+        assert_ne!(new.semantic_profile, old.semantic_profile);
+        assert_eq!(new.ir_schema_version, old.ir_schema_version);
+        assert_eq!(new.callee_sources, old.callee_sources);
+        assert_eq!(
+            serde_json::from_slice::<ProfileKey>(&serde_json::to_vec(&new).unwrap()).unwrap(),
+            new
+        );
+        assert!(detached_semantic_keys(base).any(|key| key == old));
+        assert_ne!(
+            profile_id_for(DiscoveryLimits::default(), &new).unwrap(),
+            profile_id_for(DiscoveryLimits::default(), &old).unwrap()
+        );
+    }
+
+    #[test]
+    fn i386_leavew_key_preserves_schema_and_old_plan() {
+        let base = profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
+        let old = newest_key(base.clone());
+        let new = i386_leavew_key(base.clone());
         assert_ne!(new.semantic_profile, old.semantic_profile);
         assert_eq!(new.ir_schema_version, old.ir_schema_version);
         assert_eq!(new.callee_sources, old.callee_sources);

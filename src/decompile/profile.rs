@@ -859,6 +859,8 @@ const MBA_CARRY_ADD_PROFILE_OFFSET: ProfileId = 1 << 44;
 const LOADS_READ_ONCE_PROFILE_OFFSET: ProfileId = 1 << 45;
 /// An instruction-local x86-64 LEAVEW lift, independent of the row's IR schema.
 const X86_LEAVEW_PROFILE_OFFSET: ProfileId = 1 << 46;
+/// An instruction-local i386 LEAVEW lift, independent of the row's IR schema.
+const I386_LEAVEW_PROFILE_OFFSET: ProfileId = 1 << 47;
 /// The lazy offsets above the former `u32` id.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
@@ -874,7 +876,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | UNOPTIMIZED_SWITCHES_PROFILE_OFFSET
     | MBA_CARRY_ADD_PROFILE_OFFSET
     | LOADS_READ_ONCE_PROFILE_OFFSET
-    | X86_LEAVEW_PROFILE_OFFSET;
+    | X86_LEAVEW_PROFILE_OFFSET
+    | I386_LEAVEW_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1356,6 +1359,14 @@ pub(crate) fn with_x86_leavew(base: &'static SemanticProfile) -> &'static Semant
 
 pub(crate) const fn has_x86_leavew(id: ProfileId) -> bool {
     id & X86_LEAVEW_PROFILE_OFFSET != 0
+}
+
+pub(crate) fn with_i386_leavew(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, I386_LEAVEW_PROFILE_OFFSET, 0)
+}
+
+pub(crate) const fn has_i386_leavew(id: ProfileId) -> bool {
+    id & I386_LEAVEW_PROFILE_OFFSET != 0
 }
 
 /// The id with every twin offset removed: the native row whose lift and
@@ -2159,7 +2170,9 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
-    with_x86_leavew(with_loads_read_once(before_loads_read_once()))
+    with_i386_leavew(with_x86_leavew(with_loads_read_once(
+        before_loads_read_once(),
+    )))
 }
 
 /// The dispatcher of `current()` before the loads-read-once layer: the
@@ -2597,6 +2610,15 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if has_i386_leavew(requested.id) {
+        let prior = with_offsets(requested, 0, I386_LEAVEW_PROFILE_OFFSET);
+        let selected = for_graph_with_callees(prior, graph, callees);
+        return if crate::ir::graph_has_i386_leavew(graph) {
+            with_i386_leavew(selected)
+        } else {
+            selected
+        };
+    }
     if has_x86_leavew(requested.id) {
         let prior = with_offsets(requested, 0, X86_LEAVEW_PROFILE_OFFSET);
         let selected = for_graph_with_callees(prior, graph, callees);
@@ -3052,6 +3074,15 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if has_i386_leavew(requested.id) {
+        let prior = with_offsets(requested, 0, I386_LEAVEW_PROFILE_OFFSET);
+        let selected = for_graph(prior, graph);
+        return if crate::ir::graph_has_i386_leavew(graph) {
+            with_i386_leavew(selected)
+        } else {
+            selected
+        };
+    }
     if has_x86_leavew(requested.id) {
         let prior = with_offsets(requested, 0, X86_LEAVEW_PROFILE_OFFSET);
         let selected = for_graph(prior, graph);
@@ -3403,9 +3434,9 @@ mod tests {
         );
         assert_eq!(
             super::current(),
-            with_x86_leavew(with_loads_read_once(with_mba_carry_add(
+            with_i386_leavew(with_x86_leavew(with_loads_read_once(with_mba_carry_add(
                 before_mba_carry_add()
-            )))
+            ))))
         );
         assert_eq!(probe.id, current.id | CALLEE_TYPES_PROFILE_OFFSET);
         assert!(probe.id > ProfileId::from(u32::MAX));
@@ -3441,8 +3472,8 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 47)), None);
-        assert_eq!(profile(super::current().id | (1 << 47)), None);
+        assert_eq!(profile(current.id | (1 << 48)), None);
+        assert_eq!(profile(super::current().id | (1 << 48)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -3537,11 +3568,11 @@ mod tests {
         );
         assert_eq!(
             current(),
-            with_x86_leavew(with_loads_read_once(with_mba_carry_add(
+            with_i386_leavew(with_x86_leavew(with_loads_read_once(with_mba_carry_add(
                 with_unoptimized_switches(with_source_returns(with_source_structure(
                     with_valid_c(with_pair_results(with_mba_add(with_use_types(now))))
                 )))
-            )))
+            ))))
         );
         assert_eq!(now.id, before.id | RETURN_TYPES_PROFILE_OFFSET);
         assert_eq!(before.id, 0xf_ffff_b055);
@@ -3804,7 +3835,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            X86_LEAVEW_PROFILE_OFFSET
+            I386_LEAVEW_PROFILE_OFFSET
+                + X86_LEAVEW_PROFILE_OFFSET
                 + LOADS_READ_ONCE_PROFILE_OFFSET
                 + MBA_CARRY_ADD_PROFILE_OFFSET
                 + UNOPTIMIZED_SWITCHES_PROFILE_OFFSET
@@ -4569,7 +4601,11 @@ mod tests {
                     )))
                 )))
             ))),
-            with_offsets(current(), 0, X86_LEAVEW_PROFILE_OFFSET)
+            with_offsets(
+                current(),
+                0,
+                X86_LEAVEW_PROFILE_OFFSET | I386_LEAVEW_PROFILE_OFFSET
+            )
         );
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(before_readable_text().id, 0xff_b055);
@@ -4724,8 +4760,9 @@ mod tests {
             before_loads_read_once().id
                 | LOADS_READ_ONCE_PROFILE_OFFSET
                 | X86_LEAVEW_PROFILE_OFFSET
+                | I386_LEAVEW_PROFILE_OFFSET
         );
-        assert_eq!(current().id, 0x7fff_ffff_b055);
+        assert_eq!(current().id, 0xffff_ffff_b055);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             current().passes,
@@ -4809,7 +4846,11 @@ mod tests {
             before_mba_carry_add()
         );
         assert_eq!(
-            without_loads_read_once(with_offsets(current(), 0, X86_LEAVEW_PROFILE_OFFSET)),
+            without_loads_read_once(with_offsets(
+                current(),
+                0,
+                X86_LEAVEW_PROFILE_OFFSET | I386_LEAVEW_PROFILE_OFFSET
+            )),
             before_loads_read_once()
         );
     }

@@ -4168,6 +4168,7 @@ fn pinned_selection(
     };
     if profile::base_profile_id(current.id) == profile::SYSTEM_FLOAT_VALUES_PROFILE
         || crate::ir::graph_has_x86_leavew(graph)
+        || crate::ir::graph_has_i386_leavew(graph)
     {
         return Ok(current);
     }

@@ -724,7 +724,7 @@ impl<'a> Code<'a> {
                 entry.insert(text);
             }
         }
-        let ir = crate::ir::lift_function_with_leavew(&graph, self.schema, true);
+        let ir = crate::ir::lift_function_with_leavew(&graph, self.schema, true, true);
         for block in ir.blocks {
             for instruction in block.instructions {
                 let address = instruction.address;
