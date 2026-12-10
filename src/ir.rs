@@ -3774,7 +3774,26 @@ pub(crate) fn arm32_vfp_modeled(mode: crate::arm32::ArmMode, word: u32) -> bool 
     arm32_ir::vfp_modeled(mode, word)
 }
 
+pub(crate) fn lift_function_for_profile(
+    graph: &FunctionGraph,
+    profile: &crate::decompile::profile::SemanticProfile,
+) -> FunctionIr {
+    lift_function_with_leavew(
+        graph,
+        profile.ir_schema,
+        crate::decompile::profile::has_x86_leavew(profile.id),
+    )
+}
+
 pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u32) -> FunctionIr {
+    lift_function_with_leavew(graph, schema_version, false)
+}
+
+pub(crate) fn lift_function_with_leavew(
+    graph: &FunctionGraph,
+    schema_version: u32,
+    leavew: bool,
+) -> FunctionIr {
     let convention = CallConvention::for_image(&graph.format, &graph.architecture)
         .or_else(|| aapcs32_graph(graph, schema_version).then_some(CallConvention::Aapcs32));
     let mut exact_count = 0;
@@ -3963,6 +3982,10 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                     } else {
                         opaque(record, "unsupported instruction architecture")
                     };
+                    if leavew && graph.architecture == "x86_64" && is_x86_leavew(record, 64) {
+                        lifted.status = LiftStatus::Exact;
+                        lifted.effects = x86_core::lift_leavew();
+                    }
                     if lifted.status == LiftStatus::Partial {
                         let go = (schema_version >= GO_CALL_IR_SCHEMA_VERSION)
                             .then_some(record.go_call.as_deref())
@@ -4038,6 +4061,37 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
             )
             .collect(),
     }
+}
+
+fn is_x86_leavew(record: &InstructionRecord, bitness: u32) -> bool {
+    let hex = record.bytes.as_bytes();
+    if record.flow != "next" || hex.len() < 2 || !hex[hex.len() - 2..].eq_ignore_ascii_case(b"c9") {
+        return false;
+    }
+    let mut bytes = [0; 15];
+    let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
+        return false;
+    };
+    if length != record.size as usize || length == 0 || length > bytes.len() {
+        return false;
+    }
+    let instruction = Decoder::with_ip(
+        bitness,
+        &bytes[..length],
+        record.address,
+        DecoderOptions::NONE,
+    )
+    .decode();
+    instruction.len() == length && instruction.code() == iced_x86::Code::Leavew
+}
+
+pub(crate) fn graph_has_x86_leavew(graph: &FunctionGraph) -> bool {
+    graph.architecture == "x86_64"
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| is_x86_leavew(record, 64))
 }
 
 /// The decoder's mnemonic for a recorded x86-64 instruction.
