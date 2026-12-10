@@ -126,6 +126,31 @@ fn i64_inspect_pages_the_database_without_modifying_it() {
             .unwrap();
         assert!(!output.status.success());
     }
+    let store = path.with_extension("store");
+    let imported = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .arg("import")
+        .arg(&path)
+        .arg("--store")
+        .arg(&store)
+        .output()
+        .unwrap();
+    assert!(imported.status.success());
+    let imported: serde_json::Value = serde_json::from_slice(&imported.stdout).unwrap();
+    let id = imported["binary_id"].as_str().unwrap();
+    for _ in 0..2 {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .arg("i64-inspect")
+            .arg(id)
+            .arg("--store")
+            .arg(&store)
+            .args(["--section", "records"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let page: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(page, zword::i64::query(&path, "records", 0, 100).unwrap());
+    }
+    std::fs::remove_dir_all(store).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), data);
     std::fs::remove_file(path).unwrap();
 }

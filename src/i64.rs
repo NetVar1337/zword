@@ -3,6 +3,9 @@
 //! The ID0 records and ID1 flags are database data, not verified original
 //! executable bytes. Other database sections are not interpreted here.
 
+mod cache;
+
+pub use cache::query_store;
 mod functions;
 mod id0;
 mod id1;
@@ -230,12 +233,27 @@ impl Inventory {
             "records" => {
                 let mut size = 0usize;
                 for (key, value) in db.records.iter().skip(start).take(limit) {
-                    let encoded_size = key.len().div_ceil(3) * 4 + value.len().div_ceil(3) * 4;
+                    let original_size = key.len().div_ceil(3) * 4 + value.len().div_ceil(3) * 4;
+                    let truncated = original_size > 240 * 1024;
+                    let key_part =
+                        &key[..key.len().min(if truncated { 90 * 1024 } else { key.len() })];
+                    let value_part =
+                        &value[..value
+                            .len()
+                            .min(if truncated { 90 * 1024 } else { value.len() })];
+                    let encoded_size =
+                        key_part.len().div_ceil(3) * 4 + value_part.len().div_ceil(3) * 4;
                     if !rows.is_empty() && size + encoded_size > 256 * 1024 {
                         break;
                     }
                     size += encoded_size;
-                    rows.push(json!({"key_base64": STANDARD.encode(key), "value_base64": STANDARD.encode(value)}));
+                    let mut row = json!({"key_base64": STANDARD.encode(key_part), "value_base64": STANDARD.encode(value_part)});
+                    if truncated {
+                        row["truncated"] = json!(true);
+                        row["key_bytes"] = json!(key.len());
+                        row["value_bytes"] = json!(value.len());
+                    }
+                    rows.push(row);
                 }
             }
             "ranges" => {
@@ -582,6 +600,73 @@ mod tests {
         assert_eq!(page["rows"][0]["truncated"], true);
         assert_eq!(page["rows"][0]["name"].as_str().unwrap().len(), 16 * 1024);
         assert_eq!(page["next_offset"], 1);
+    }
+
+    #[test]
+    fn oversized_raw_record_is_bounded_and_pageable() {
+        let mut inventory = Inventory::default();
+        inventory.records_loaded = true;
+        inventory.db.records = vec![
+            (vec![b'k'; 300_000], b"value".to_vec()),
+            (b"next".to_vec(), vec![]),
+        ];
+        let page = inventory
+            .query(Path::new("unused"), "records", 0, 1)
+            .unwrap();
+        assert_eq!(page["rows"][0]["truncated"], true);
+        assert_eq!(page["rows"][0]["key_bytes"], 300_000);
+        assert_eq!(page["next_offset"], 1);
+        assert!(serde_json::to_vec(&page).unwrap().len() < 256 * 1024);
+    }
+
+    #[test]
+    fn store_pages_survive_other_snapshots_and_detect_corruption() -> Result<()> {
+        let root = crate::store::trust::tests::scratch("i64-pages");
+        let staging = crate::store::Materialization::new(&root)?;
+        let a = staging.directory().join("a");
+        let b = staging.directory().join("b");
+        let first = fixture();
+        let mut second = first.clone();
+        second[105 + 233] = b'w';
+        std::fs::write(&a, &first)?;
+        std::fs::write(&b, &second)?;
+        let a = crate::store::snapshot_input(&a, &root, 1_000_000)?;
+        let b = crate::store::snapshot_input(&b, &root, 1_000_000)?;
+        let page_a = query_store(&root, &a.binary_id, "records", 0, 1)?;
+        let page_b = query_store(&root, &b.binary_id, "records", 0, 1)?;
+        assert_ne!(page_a["rows"], page_b["rows"]);
+        assert_eq!(query_store(&root, &a.binary_id, "records", 0, 1)?, page_a);
+        assert_eq!(query_store(&root, &a.binary_id, "records", 0, 1)?, page_a);
+        let dir = crate::store::object_directory(&root, &a.binary_id, false)?;
+        let lookup = dir.join("i64-inventory-v1-records.id");
+        let id = std::fs::read_to_string(&lookup)?;
+        let pack = dir.join(format!("i64-inventory-v1-records-{id}.bin"));
+        let mut file = std::fs::OpenOptions::new().write(true).open(pack)?;
+        file.write_all(b"X")?;
+        drop(file);
+        assert!(query_store(&root, &a.binary_id, "records", 0, 1).is_err());
+        drop(staging);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_cache_rejects_redirected_lookup() -> Result<()> {
+        let root = crate::store::trust::tests::scratch("i64-redirect");
+        let staging = crate::store::Materialization::new(&root)?;
+        let source = staging.directory().join("source");
+        std::fs::write(&source, fixture())?;
+        let snapshot = crate::store::snapshot_input(&source, &root, 1_000_000)?;
+        let dir = crate::store::object_directory(&root, &snapshot.binary_id, false)?;
+        let target = staging.directory().join("target");
+        std::fs::write(&target, b"untouched")?;
+        std::os::unix::fs::symlink(&target, dir.join("i64-inventory-v1-records.id"))?;
+        assert!(query_store(&root, &snapshot.binary_id, "records", 0, 1).is_err());
+        assert_eq!(std::fs::read(&target)?, b"untouched");
+        drop(staging);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

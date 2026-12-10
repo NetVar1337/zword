@@ -773,6 +773,9 @@ enum Command {
     /// Inspect read-only IDA database functions, names, types, records, ranges, or flags.
     I64Inspect {
         path: PathBuf,
+        /// Read a previously imported binary ID from this store and persist pages.
+        #[arg(long)]
+        store: Option<PathBuf>,
         /// Database section to page.
         #[arg(long, default_value = "ranges", value_parser = ["records", "ranges", "flags", "functions", "names", "types"])]
         section: String,
@@ -2791,19 +2794,20 @@ fn run(command: Command) -> Result<()> {
         Command::Firmware(command) => zword::raw_firmware_cli::run(command)?,
         Command::I64Inspect {
             path,
+            store,
             section,
             offset,
             limit,
         } => {
-            println!(
-                "{}",
-                serde_json::to_string(&zword::i64::query(
-                    &path,
-                    &section,
-                    offset,
-                    limit as usize
-                )?)?
-            );
+            let page = if let Some(store) = store {
+                let id = path
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("binary ID is not UTF-8"))?;
+                zword::i64::query_store(&store, id, &section, offset, limit as usize)?
+            } else {
+                zword::i64::query(&path, &section, offset, limit as usize)?
+            };
+            println!("{}", serde_json::to_string(&page)?);
         }
         Command::Inspect(InspectArgs {
             path,

@@ -1442,7 +1442,6 @@ struct State {
     sweep_jobs: Mutex<HashMap<SweepKey, Arc<SweepJob>>>,
     /// Pinned pages and whole-function answers already verified and served.
     results: Mutex<ResultCache>,
-    i64_inventory: Mutex<Option<(String, zword::i64::Inventory)>>,
     /// Send structuredContent in addition to the text block.
     structured_content: bool,
     /// The operator's local symbol directories (zword::types::symbols).
@@ -1777,7 +1776,6 @@ impl State {
             stack_cookie_checks: Mutex::new(HashMap::new()),
             sweep_jobs: Mutex::new(HashMap::new()),
             results: Mutex::new(ResultCache::default()),
-            i64_inventory: Mutex::new(None),
             structured_content: false,
             symbol_path: Default::default(),
             capsule_lease: None,
@@ -5669,16 +5667,10 @@ impl Zword {
             Err(error) => return failure(error),
         };
         self.run(Lane::Heavy, None, Some(id.clone()), move |state, path| {
-            let path = path.context("missing verified snapshot")?;
-            let mut cache = state
-                .i64_inventory
-                .lock()
-                .map_err(|_| anyhow::anyhow!("i64 inventory cache poisoned"))?;
-            if cache.as_ref().is_none_or(|(cached_id, _)| cached_id != &id) {
-                *cache = Some((id.clone(), zword::i64::Inventory::default()));
-            }
-            let mut result = cache.as_mut().unwrap().1.query(
-                &path,
+            let _path = path.context("missing verified snapshot")?;
+            let mut result = zword::i64::query_store(
+                &state.store,
+                &id,
                 request.section.as_deref().unwrap_or("ranges"),
                 request.offset.unwrap_or(0),
                 limit,
