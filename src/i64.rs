@@ -186,8 +186,7 @@ impl Inventory {
         if section == "functions" {
             if !db.records.iter().any(|(key, _)| key == b"N$ funcs") {
                 let mut page = inventory_page(section, &[], offset, limit)?;
-                let mut reasons = vec!["missing_$ funcs_netnode"];
-                reasons.extend(db.partial);
+                let reasons = [db.partial.unwrap_or("missing_$ funcs_netnode")];
                 mark_partial(&mut page, &reasons);
                 return Ok(page);
             }
@@ -598,6 +597,11 @@ mod tests {
             assert_eq!(page["partial"], true);
             assert_eq!(page["partial_reasons"][0], "section_compressed_bytes_limit");
             assert_eq!(page["rows"], json!([]));
+            let functions = query(path, "functions", 0, 1).unwrap();
+            assert_eq!(
+                functions["partial_reasons"],
+                json!(["section_compressed_bytes_limit"])
+            );
         });
     }
 
