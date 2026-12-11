@@ -1,0 +1,5 @@
+Inter.ttf: https://github.com/google/fonts/blob/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf
+Inter-OFL.txt: https://github.com/google/fonts/blob/main/ofl/inter/OFL.txt
+JetBrainsMono.ttf: https://github.com/google/fonts/blob/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf
+JetBrainsMono-OFL.txt: https://github.com/google/fonts/blob/main/ofl/jetbrainsmono/OFL.txt
+Both fonts are distributed under the SIL Open Font License 1.1; see the adjacent notices.
